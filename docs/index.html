@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>KaraokeMaker Web — 100% Browser-Based Karaoke Studio</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=Noto+Naskh+Arabic:wght@400;700&family=Noto+Nastaliq+Urdu:wght@400;700&family=Noto+Sans+Devanagari:wght@400;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-icon">♪</div>
+      <div>
+        <h1>KaraokeMaker Web</h1>
+        <p class="subtitle">100% Browser-Local • Zero Server • Urdu اردو • Hindi हिन्दी • English</p>
+      </div>
+    </div>
+    <div class="status-pills" id="capPills">
+      <span class="pill" id="pillWebGPU">WebGPU</span>
+      <span class="pill" id="pillWebCodecs">WebCodecs</span>
+      <span class="pill" id="pillExport">Export</span>
+      <span class="pill" id="pillRAM">RAM</span>
+    </div>
+  </header>
+
+  <div class="notice-bar" id="noticeBar">
+    🔒 <strong>100% Private:</strong> All audio/video processing happens locally inside your browser — nothing is uploaded to any server. First AI transcription downloads the Whisper model from HuggingFace CDN once and caches it locally. Large videos and mobile devices may run slower.
+  </div>
+
+  <main class="workspace">
+    <!-- LEFT COLUMN -->
+    <section class="controls-col">
+
+      <!-- 1. Upload Audio / Video -->
+      <div class="card">
+        <div class="card-header">
+          <span class="step-num">1</span>
+          <h2>Upload Audio or Video</h2>
+          <span class="badge hidden" id="mediaTypeBadge">AUDIO</span>
+        </div>
+        <div class="dropzone" id="dropzone">
+          <input type="file" id="mediaInput" accept="audio/*,video/*,.mp3,.wav,.m4a,.flac,.aac,.ogg,.mp4,.mkv,.mov,.avi,.webm" hidden />
+          <div class="drop-icon">♫</div>
+          <p id="uploadText">Drag &amp; drop audio/video here, or <button type="button" class="link-btn" id="browseBtn">browse</button></p>
+          <small>Audio: MP3, WAV, M4A, FLAC, OGG • Video: MP4, WEBM, MOV, MKV</small>
+        </div>
+        <div class="file-info hidden" id="fileInfo">
+          <strong id="fileName"></strong>
+          <span id="fileMeta"></span>
+        </div>
+        <canvas id="waveformCanvas" class="waveform-canvas hidden" width="380" height="44"></canvas>
+      </div>
+
+      <!-- 2. Local AI Transcription (Transformers.js) -->
+      <div class="card">
+        <div class="card-header">
+          <span class="step-num">2</span>
+          <h2>Browser AI Transcription</h2>
+        </div>
+        <div class="grid-2">
+          <label class="field">
+            <span>Language</span>
+            <select id="languageSelect">
+              <option value="auto">Auto Detect</option>
+              <option value="ur">Urdu (اردو script)</option>
+              <option value="hi">Hindi (हिन्दी Devanagari)</option>
+              <option value="en">English</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Whisper Model (Browser)</span>
+            <select id="modelSelect">
+              <option value="Xenova/whisper-tiny">whisper-tiny (fast ~40 MB)</option>
+              <option value="Xenova/whisper-base" selected>whisper-base (balanced ~75 MB)</option>
+              <option value="Xenova/whisper-small">whisper-small (accurate ~250 MB)</option>
+            </select>
+          </label>
+        </div>
+        <div class="grid-2">
+          <label class="field">
+            <span>Words Per Line</span>
+            <input type="number" id="wordsPerLine" value="6" min="2" max="12" />
+          </label>
+          <label class="field">
+            <span>Compute Device</span>
+            <select id="deviceSelect">
+              <option value="wasm">CPU / WASM (compatible)</option>
+            </select>
+          </label>
+        </div>
+        <div class="export-actions">
+          <button type="button" class="btn btn-primary btn-full" id="transcribeBtn" disabled>
+            3. Transcribe Locally (Word Timestamps)
+          </button>
+          <button type="button" class="btn btn-danger hidden" id="cancelTranscribeBtn">Cancel</button>
+        </div>
+        <div class="progress-wrap hidden" id="trProgressWrap">
+          <div class="progress-bar"><div class="progress-fill" id="trProgressFill"></div></div>
+        </div>
+        <div class="status-msg hidden" id="transcribeStatus"></div>
+      </div>
+
+      <!-- 3. Style Presets (Built-in + Local Custom + JSON Import/Export) -->
+      <div class="card">
+        <div class="card-header">
+          <span class="step-num">★</span>
+          <h2>Style Presets</h2>
+          <span class="badge" id="presetCountBadge">0</span>
+        </div>
+        <div class="preset-row">
+          <select id="presetSelect"></select>
+          <button type="button" class="btn btn-sm" id="applyPresetBtn">Apply</button>
+        </div>
+        <small class="preset-desc" id="presetDesc"></small>
+        <div class="preset-actions">
+          <button type="button" class="btn btn-sm" id="savePresetBtn">+ Save</button>
+          <button type="button" class="btn btn-sm" id="dupPresetBtn">Duplicate</button>
+          <button type="button" class="btn btn-sm" id="delPresetBtn">Delete</button>
+          <button type="button" class="btn btn-sm" id="exportPresetsBtn">Export JSON</button>
+          <button type="button" class="btn btn-sm" id="importPresetsBtn">Import JSON</button>
+          <input type="file" id="importPresetsInput" accept=".json,application/json" hidden />
+        </div>
+        <div class="status-msg hidden" id="presetStatus"></div>
+      </div>
+
+      <!-- 4. Aspect Ratio & Background -->
+      <div class="card">
+        <div class="card-header">
+          <span class="step-num">6</span>
+          <h2>Aspect Ratio &amp; Background</h2>
+        </div>
+        <div class="seg-group-3" id="aspectGroup">
+          <button type="button" class="seg-btn hidden" id="aspectOriginalBtn" data-aspect="original">Original<br><small id="origResLabel">Video</small></button>
+          <button type="button" class="seg-btn active" data-aspect="16:9">16:9<br><small>1920×1080</small></button>
+          <button type="button" class="seg-btn" data-aspect="9:16">9:16<br><small>1080×1920</small></button>
+        </div>
+        <div id="videoOptionsBox" class="hidden" style="margin-top:10px;">
+          <label class="field">
+            <span>Video Background Mode</span>
+            <select id="videoBgMode">
+              <option value="original" selected>Original Video</option>
+              <option value="dark">Original Video + Dark Overlay</option>
+              <option value="blur">Blurred Original Video</option>
+              <option value="solid">Solid Color Background</option>
+            </select>
+          </label>
+          <div class="grid-2" style="margin-top:8px;">
+            <label class="field">
+              <span>Resize / Fit Mode</span>
+              <select id="fitMode">
+                <option value="crop" selected>Crop (no stretch)</option>
+                <option value="fit">Fit (letterbox)</option>
+                <option value="blur_bg">Fit + Blurred BG</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Darkness (<span id="darkOpacityVal">45%</span>)</span>
+              <input type="range" id="darkOpacity" min="0.1" max="0.85" step="0.05" value="0.45" />
+            </label>
+          </div>
+        </div>
+        <label class="field" id="solidBgBox" style="margin-top:10px;">
+          <span>Solid Background Color</span>
+          <div class="swatches" id="bgSwatches">
+            <button type="button" class="swatch active" data-color="#000000" style="background:#000000"></button>
+            <button type="button" class="swatch" data-color="#FFFFFF" style="background:#FFFFFF"></button>
+            <button type="button" class="swatch" data-color="#B91C1C" style="background:#B91C1C"></button>
+            <button type="button" class="swatch" data-color="#1D4ED8" style="background:#1D4ED8"></button>
+            <button type="button" class="swatch" data-color="#15803D" style="background:#15803D"></button>
+            <input type="color" id="bgCustomColor" value="#000000" />
+          </div>
+        </label>
+      </div>
+
+      <!-- 5. Text Appearance -->
+      <div class="card">
+        <div class="card-header">
+          <span class="step-num">8</span>
+          <h2>Text Colors &amp; Style</h2>
+        </div>
+        <div class="grid-3">
+          <label class="field">
+            <span>Upcoming</span>
+            <div class="color-row"><input type="color" id="upcomingColor" value="#FFFFFF" /><span id="upcomingHex">#FFF</span></div>
+          </label>
+          <label class="field">
+            <span>Current</span>
+            <div class="color-row"><input type="color" id="currentColor" value="#FFD60A" /><span id="currentHex">#FFD60A</span></div>
+          </label>
+          <label class="field">
+            <span>Sung</span>
+            <div class="color-row"><input type="color" id="sungColor" value="#FFD60A" /><span id="sungHex">#FFD60A</span></div>
+          </label>
+        </div>
+        <div class="grid-2">
+          <label class="field">
+            <span>Font Family</span>
+            <select id="fontFamily">
+              <option value="Noto Nastaliq Urdu">Noto Nastaliq Urdu (اردو)</option>
+              <option value="Noto Naskh Arabic">Noto Naskh Arabic (اردو)</option>
+              <option value="Jameel Noori Nastaleeq">Jameel Noori Nastaleeq (Local)</option>
+              <option value="Noto Sans Devanagari">Noto Sans Devanagari (हिन्दी)</option>
+              <option value="Inter" selected>Inter (English)</option>
+              <option value="Arial">Arial</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Font Size</span>
+            <input type="number" id="fontSize" value="76" min="24" max="160" />
+          </label>
+        </div>
+        <div class="grid-3">
+          <label class="field">
+            <span>Weight</span>
+            <select id="fontBold"><option value="true" selected>Bold</option><option value="false">Regular</option></select>
+          </label>
+          <label class="field">
+            <span>Align</span>
+            <select id="textAlign"><option value="center" selected>Center</option><option value="left">Left</option><option value="right">Right</option></select>
+          </label>
+          <label class="field">
+            <span>Position</span>
+            <select id="verticalPos"><option value="top">Top</option><option value="middle" selected>Middle</option><option value="bottom">Bottom</option></select>
+          </label>
+        </div>
+        <div class="grid-3">
+          <label class="field"><span>Line Space</span><input type="number" id="lineSpacing" value="1.35" min="0.8" max="2.5" step="0.05" /></label>
+          <label class="field"><span>Outline</span><input type="number" id="outlineWidth" value="3.5" min="0" max="12" step="0.5" /></label>
+          <label class="field"><span>Shadow</span><input type="number" id="shadowDepth" value="2" min="0" max="10" step="0.5" /></label>
+        </div>
+      </div>
+
+      <!-- 6. Browser Export -->
+      <div class="card">
+        <div class="card-header">
+          <span class="step-num">10</span>
+          <h2>Export Video (In-Browser)</h2>
+        </div>
+        <label class="checkbox-field" style="margin-bottom:8px;">
+          <input type="checkbox" id="lowResourceMode" />
+          <span>Low-Resource Mode (720p, 24 FPS — easier on RAM/mobile)</span>
+        </label>
+        <div class="export-actions">
+          <button type="button" class="btn btn-accent btn-full" id="exportBtn" disabled>Export Karaoke Video</button>
+          <button type="button" class="btn btn-danger hidden" id="cancelExportBtn">Cancel</button>
+        </div>
+        <div class="progress-wrap hidden" id="exportProgressWrap">
+          <div class="progress-bar"><div class="progress-fill" id="exportProgressFill"></div></div>
+          <div class="progress-meta"><span id="exportProgressText">0%</span><span id="exportEta"></span></div>
+        </div>
+        <div class="status-msg hidden" id="exportStatus"></div>
+        <div class="final-video hidden" id="finalVideoWrap">
+          <video id="finalVideo" controls></video>
+          <a id="downloadLink" class="btn btn-primary btn-full" download>Download Video</a>
+        </div>
+      </div>
+    </section>
+
+    <!-- RIGHT COLUMN -->
+    <section class="stage-col">
+      <div class="card">
+        <div class="card-header">
+          <span class="step-num">9</span>
+          <h2>Live Karaoke Preview (Canvas)</h2>
+          <span class="badge" id="previewLangBadge">EN</span>
+        </div>
+        <div class="stage-shell">
+          <canvas id="previewCanvas" class="stage-canvas" width="960" height="540"></canvas>
+        </div>
+        <div class="transport">
+          <button type="button" class="btn btn-icon" id="playPauseBtn">▶</button>
+          <span class="time-label" id="currentTime">0:00.0</span>
+          <input type="range" id="seekBar" min="0" max="100" value="0" step="0.01" />
+          <span class="time-label" id="totalTime">0:00.0</span>
+        </div>
+        <audio id="audioPlayer" preload="metadata" hidden></audio>
+        <video id="videoPlayer" preload="metadata" playsinline muted hidden></video>
+      </div>
+
+      <div class="card">
+        <div class="tabs">
+          <button type="button" class="tab-btn active" data-tab="linesTab">4. Edit Lyrics</button>
+          <button type="button" class="tab-btn" data-tab="wordsTab">5. Word Timing Editor</button>
+          <button type="button" class="btn btn-sm" id="addLineBtn" style="margin-left:auto;">+ Add Line</button>
+        </div>
+        <div class="tab-panel active" id="linesTab">
+          <div id="linesEditor" class="editor-list">
+            <p class="empty-note">Upload audio/video &amp; transcribe — or click "+ Add Line" to test karaoke right away.</p>
+          </div>
+        </div>
+        <div class="tab-panel" id="wordsTab">
+          <div class="word-table-wrap">
+            <table class="word-table">
+              <thead><tr><th>#</th><th>Word</th><th>Start (s)</th><th>End (s)</th><th></th></tr></thead>
+              <tbody id="wordsEditorBody"><tr><td colspan="5" class="empty-note">No words yet.</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

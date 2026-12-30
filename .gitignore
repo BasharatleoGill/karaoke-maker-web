@@ -1,0 +1,10 @@
+# Ignore local runtime media, caches, and generated test outputs
+KaraokeMaker/uploads/
+KaraokeMaker/vocals/
+KaraokeMaker/subtitles/
+KaraokeMaker/exports/
+KaraokeMaker/logs/
+**/__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
