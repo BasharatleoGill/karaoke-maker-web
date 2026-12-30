@@ -3,305 +3,475 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>KaraokeMaker Web — 100% Browser-Based Karaoke Studio</title>
+  <title>KaraokeMaker Studio — Browser Video Editor</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=Noto+Naskh+Arabic:wght@400;700&family=Noto+Nastaliq+Urdu:wght@400;700&family=Noto+Sans+Devanagari:wght@400;700&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Noto+Naskh+Arabic:wght@400;700&family=Noto+Nastaliq+Urdu:wght@400;700&family=Noto+Sans+Devanagari:wght@400;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <div class="brand-icon">♪</div>
-      <div>
-        <h1>KaraokeMaker Web</h1>
-        <p class="subtitle">100% Browser-Local • Zero Server • Urdu اردو • Hindi हिन्दी • English</p>
-      </div>
-    </div>
-    <div class="status-pills" id="capPills">
-      <span class="pill" id="pillWebGPU">WebGPU</span>
-      <span class="pill" id="pillWebCodecs">WebCodecs</span>
-      <span class="pill" id="pillExport">Export</span>
-      <span class="pill" id="pillRAM">RAM</span>
-    </div>
-  </header>
-
-  <div class="notice-bar" id="noticeBar">
-    🔒 <strong>100% Private:</strong> All audio/video processing happens locally inside your browser — nothing is uploaded to any server. First AI transcription downloads the Whisper model from HuggingFace CDN once and caches it locally. Large videos and mobile devices may run slower.
-  </div>
-
-  <main class="workspace">
-    <!-- LEFT COLUMN -->
-    <section class="controls-col">
-
-      <!-- 1. Upload Audio / Video -->
-      <div class="card">
-        <div class="card-header">
-          <span class="step-num">1</span>
-          <h2>Upload Audio or Video</h2>
-          <span class="badge hidden" id="mediaTypeBadge">AUDIO</span>
-        </div>
-        <div class="dropzone" id="dropzone">
-          <input type="file" id="mediaInput" accept="audio/*,video/*,.mp3,.wav,.m4a,.flac,.aac,.ogg,.mp4,.mkv,.mov,.avi,.webm" hidden />
-          <div class="drop-icon">♫</div>
-          <p id="uploadText">Drag &amp; drop audio/video here, or <button type="button" class="link-btn" id="browseBtn">browse</button></p>
-          <small>Audio: MP3, WAV, M4A, FLAC, OGG • Video: MP4, WEBM, MOV, MKV</small>
-        </div>
-        <div class="file-info hidden" id="fileInfo">
-          <strong id="fileName"></strong>
-          <span id="fileMeta"></span>
-        </div>
-        <canvas id="waveformCanvas" class="waveform-canvas hidden" width="380" height="44"></canvas>
+  <div class="editor-shell">
+    <!-- A. TOP TOOLBAR -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="app-mark" title="KaraokeMaker Studio">♪</div>
+        <input id="projectName" class="project-name-input" value="Untitled Karaoke Project" aria-label="Project name" />
+        <span class="save-badge" id="saveStatus">Saved</span>
       </div>
 
-      <!-- 2. Local AI Transcription (Transformers.js) -->
-      <div class="card">
-        <div class="card-header">
-          <span class="step-num">2</span>
-          <h2>Browser AI Transcription</h2>
-        </div>
-        <div class="grid-2">
-          <label class="field">
-            <span>Language</span>
-            <select id="languageSelect">
-              <option value="auto">Auto Detect</option>
-              <option value="ur">Urdu (اردو script)</option>
-              <option value="hi">Hindi (हिन्दी Devanagari)</option>
-              <option value="en">English</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>Whisper Model (Browser)</span>
-            <select id="modelSelect">
-              <option value="Xenova/whisper-tiny">whisper-tiny (fast ~40 MB)</option>
-              <option value="Xenova/whisper-base" selected>whisper-base (balanced ~75 MB)</option>
-              <option value="Xenova/whisper-small">whisper-small (accurate ~250 MB)</option>
-            </select>
-          </label>
-        </div>
-        <div class="grid-2">
-          <label class="field">
-            <span>Words Per Line</span>
-            <input type="number" id="wordsPerLine" value="6" min="2" max="12" />
-          </label>
-          <label class="field">
-            <span>Compute Device</span>
-            <select id="deviceSelect">
-              <option value="wasm">CPU / WASM (compatible)</option>
-            </select>
-          </label>
-        </div>
-        <div class="export-actions">
-          <button type="button" class="btn btn-primary btn-full" id="transcribeBtn" disabled>
-            3. Transcribe Locally (Word Timestamps)
+      <div class="topbar-center">
+        <button type="button" class="tb-btn" id="importMediaBtn" title="Import Video, Audio, or Image">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+          Import
+        </button>
+        <div class="tb-sep"></div>
+        <button type="button" class="tb-icon-btn" id="undoBtn" title="Undo (Ctrl+Z)" disabled>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
+        </button>
+        <button type="button" class="tb-icon-btn" id="redoBtn" title="Redo (Ctrl+Y)" disabled>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg>
+        </button>
+        <button type="button" class="tb-btn" id="saveProjectBtn" title="Save Project Locally">Save</button>
+        <div class="tb-sep"></div>
+        <select id="topAspectSelect" class="tb-select" title="Project Aspect Ratio">
+          <option value="16:9">16:9 (1920×1080)</option>
+          <option value="9:16">9:16 (1080×1920)</option>
+          <option value="original">Original Ratio</option>
+        </select>
+        <select id="previewQualitySelect" class="tb-select" title="Preview Quality">
+          <option value="full" selected>Preview: Full</option>
+          <option value="half">Preview: Half</option>
+          <option value="low">Preview: Low</option>
+        </select>
+      </div>
+
+      <div class="topbar-right">
+        <span class="cap-pill" id="pillWebGPU">WASM</span>
+        <span class="cap-pill" id="pillExport">MP4</span>
+        <button type="button" class="export-cta" id="openExportBtn">Export</button>
+      </div>
+    </header>
+
+    <!-- UPPER WORKSPACE: LEFT PANEL + CENTER MONITOR + RIGHT INSPECTOR -->
+    <div class="workspace-upper">
+      <!-- B. LEFT MEDIA PANEL -->
+      <aside class="left-panel">
+        <nav class="left-rail" id="leftRail" aria-label="Editor tabs">
+          <button type="button" class="rail-btn active" data-tab="media">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m10 9 5 3-5 3z"/></svg>
+            <span>Media</span>
           </button>
-          <button type="button" class="btn btn-danger hidden" id="cancelTranscribeBtn">Cancel</button>
-        </div>
-        <div class="progress-wrap hidden" id="trProgressWrap">
-          <div class="progress-bar"><div class="progress-fill" id="trProgressFill"></div></div>
-        </div>
-        <div class="status-msg hidden" id="transcribeStatus"></div>
-      </div>
+          <button type="button" class="rail-btn" data-tab="audio">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+            <span>Audio</span>
+          </button>
+          <button type="button" class="rail-btn" data-tab="subtitles">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 12h4m2 0h6M6 15h8"/></svg>
+            <span>Subtitles</span>
+          </button>
+          <button type="button" class="rail-btn" data-tab="text">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 7V4h16v3M9 20h6M12 4v16"/></svg>
+            <span>Text</span>
+          </button>
+          <button type="button" class="rail-btn" data-tab="presets">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m12 3 2.6 5.3 5.9.8-4.2 4.1 1 5.8L12 16.2 6.7 19l1-5.8L3.5 9.1l5.9-.8z"/></svg>
+            <span>Presets</span>
+          </button>
+          <button type="button" class="rail-btn" data-tab="effects">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3v3m0 12v3M3 12h3m12 0h3m-2.6-6.4-2.1 2.1M7.7 16.3l-2.1 2.1m12.8 0-2.1-2.1M7.7 7.7 5.6 5.6"/></svg>
+            <span>Effects</span>
+          </button>
+          <button type="button" class="rail-btn" data-tab="background">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>
+            <span>BG</span>
+          </button>
+          <button type="button" class="rail-btn" data-tab="transitions">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m4 7 6 5-6 5zm10 0 6 5-6 5z"/></svg>
+            <span>Trans.</span>
+          </button>
+        </nav>
 
-      <!-- 3. Style Presets (Built-in + Local Custom + JSON Import/Export) -->
-      <div class="card">
-        <div class="card-header">
-          <span class="step-num">★</span>
-          <h2>Style Presets</h2>
-          <span class="badge" id="presetCountBadge">0</span>
-        </div>
-        <div class="preset-row">
-          <select id="presetSelect"></select>
-          <button type="button" class="btn btn-sm" id="applyPresetBtn">Apply</button>
-        </div>
-        <small class="preset-desc" id="presetDesc"></small>
-        <div class="preset-actions">
-          <button type="button" class="btn btn-sm" id="savePresetBtn">+ Save</button>
-          <button type="button" class="btn btn-sm" id="dupPresetBtn">Duplicate</button>
-          <button type="button" class="btn btn-sm" id="delPresetBtn">Delete</button>
-          <button type="button" class="btn btn-sm" id="exportPresetsBtn">Export JSON</button>
-          <button type="button" class="btn btn-sm" id="importPresetsBtn">Import JSON</button>
-          <input type="file" id="importPresetsInput" accept=".json,application/json" hidden />
-        </div>
-        <div class="status-msg hidden" id="presetStatus"></div>
-      </div>
+        <div class="left-drawer">
+          <!-- MEDIA TAB -->
+          <div class="drawer-pane active" id="pane-media">
+            <div class="pane-head">
+              <h3>Media Bin</h3>
+              <button type="button" class="mini-btn accent" id="addMediaPaneBtn">+ Import</button>
+            </div>
+            <input type="file" id="mediaInput" accept="audio/*,video/*,image/*,.mp3,.wav,.m4a,.flac,.aac,.ogg,.mp4,.mkv,.mov,.avi,.webm" multiple hidden />
+            <div class="drop-zone" id="dropzone">
+              <div class="drop-title">Drop Video, Audio, or Image</div>
+              <div class="drop-sub">100% local • MP3, WAV, MP4, WEBM, MOV</div>
+            </div>
+            <div class="media-grid" id="mediaLibrary"></div>
+            <div class="privacy-note">🔒 Files stay inside your browser memory. Nothing is uploaded.</div>
+          </div>
 
-      <!-- 4. Aspect Ratio & Background -->
-      <div class="card">
-        <div class="card-header">
-          <span class="step-num">6</span>
-          <h2>Aspect Ratio &amp; Background</h2>
-        </div>
-        <div class="seg-group-3" id="aspectGroup">
-          <button type="button" class="seg-btn hidden" id="aspectOriginalBtn" data-aspect="original">Original<br><small id="origResLabel">Video</small></button>
-          <button type="button" class="seg-btn active" data-aspect="16:9">16:9<br><small>1920×1080</small></button>
-          <button type="button" class="seg-btn" data-aspect="9:16">9:16<br><small>1080×1920</small></button>
-        </div>
-        <div id="videoOptionsBox" class="hidden" style="margin-top:10px;">
-          <label class="field">
-            <span>Video Background Mode</span>
-            <select id="videoBgMode">
-              <option value="original" selected>Original Video</option>
-              <option value="dark">Original Video + Dark Overlay</option>
-              <option value="blur">Blurred Original Video</option>
-              <option value="solid">Solid Color Background</option>
-            </select>
-          </label>
-          <div class="grid-2" style="margin-top:8px;">
-            <label class="field">
-              <span>Resize / Fit Mode</span>
-              <select id="fitMode">
-                <option value="crop" selected>Crop (no stretch)</option>
-                <option value="fit">Fit (letterbox)</option>
-                <option value="blur_bg">Fit + Blurred BG</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>Darkness (<span id="darkOpacityVal">45%</span>)</span>
-              <input type="range" id="darkOpacity" min="0.1" max="0.85" step="0.05" value="0.45" />
-            </label>
+          <!-- AUDIO & AI TAB -->
+          <div class="drawer-pane" id="pane-audio">
+            <div class="pane-head"><h3>Audio &amp; AI Whisper</h3></div>
+            <div class="field-stack">
+              <label>Language
+                <select id="languageSelect">
+                  <option value="auto">Auto Detect</option>
+                  <option value="ur">Urdu (اردو RTL)</option>
+                  <option value="hi">Hindi (हिन्दी Devanagari)</option>
+                  <option value="en">English</option>
+                </select>
+              </label>
+              <label>Whisper Model (Browser)
+                <select id="modelSelect">
+                  <option value="Xenova/whisper-tiny">whisper-tiny (~40 MB, fast)</option>
+                  <option value="Xenova/whisper-base" selected>whisper-base (~75 MB, balanced)</option>
+                  <option value="Xenova/whisper-small">whisper-small (~250 MB, accurate)</option>
+                </select>
+              </label>
+              <label>Compute Device
+                <select id="deviceSelect">
+                  <option value="wasm">CPU / WASM (compatible)</option>
+                </select>
+              </label>
+              <label>Max Words / Segment
+                <input type="number" id="wordsPerLine" value="5" min="2" max="12" />
+              </label>
+            </div>
+            <div class="btn-row">
+              <button type="button" class="mini-btn accent full" id="transcribeBtn" disabled>Auto-Generate Subtitles</button>
+              <button type="button" class="mini-btn danger hidden" id="cancelTranscribeBtn">Cancel</button>
+            </div>
+            <div class="progress-track hidden" id="trProgressWrap"><div class="progress-fill" id="trProgressFill"></div></div>
+            <div class="status-note hidden" id="transcribeStatus"></div>
+          </div>
+
+          <!-- SUBTITLES TAB -->
+          <div class="drawer-pane" id="pane-subtitles">
+            <div class="pane-head">
+              <h3>Subtitles</h3>
+              <button type="button" class="mini-btn accent" id="addSubBtn">+ Line</button>
+            </div>
+            <div class="field-stack">
+              <label>Caption Mode
+                <select id="captionModeSelect">
+                  <option value="word" selected>Word-by-Word Karaoke</option>
+                  <option value="phrase">Phrase-by-Phrase</option>
+                  <option value="normal">Normal Subtitles</option>
+                  <option value="highlight">Highlighted Lyrics</option>
+                </select>
+              </label>
+            </div>
+            <div class="subtitle-list" id="subtitleListPane">
+              <div class="empty-tip">Import media and run Auto-Generate Subtitles, or click <strong>+ Line</strong> to create clips on the timeline.</div>
+            </div>
+          </div>
+
+          <!-- TEXT TAB -->
+          <div class="drawer-pane" id="pane-text">
+            <div class="pane-head"><h3>Text Templates</h3></div>
+            <div class="template-cards">
+              <button type="button" class="tpl-card" data-tpl="en">
+                <div class="tpl-sample">Sing Along</div>
+                <span>English Karaoke Line</span>
+              </button>
+              <button type="button" class="tpl-card" data-tpl="ur">
+                <div class="tpl-sample ur">دل کی بات زبان پر</div>
+                <span>Urdu Nastaliq RTL</span>
+              </button>
+              <button type="button" class="tpl-card" data-tpl="hi">
+                <div class="tpl-sample hi">दिल की बात जुबान पर</div>
+                <span>Hindi Devanagari</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- PRESETS TAB -->
+          <div class="drawer-pane" id="pane-presets">
+            <div class="pane-head">
+              <h3>Style Presets</h3>
+              <span class="count-pill" id="presetCount">0</span>
+            </div>
+            <div class="btn-row wrap" style="margin-bottom:8px;">
+              <button type="button" class="mini-btn" id="savePresetBtn">+ Save</button>
+              <button type="button" class="mini-btn" id="dupPresetBtn">Duplicate</button>
+              <button type="button" class="mini-btn" id="delPresetBtn">Delete</button>
+              <button type="button" class="mini-btn" id="exportPresetsBtn">Export JSON</button>
+              <button type="button" class="mini-btn" id="importPresetsBtn">Import</button>
+              <input type="file" id="importPresetsInput" accept=".json,application/json" hidden />
+            </div>
+            <div class="preset-grid" id="presetGrid"></div>
+            <div class="status-note hidden" id="presetStatus"></div>
+          </div>
+
+          <!-- EFFECTS TAB -->
+          <div class="drawer-pane" id="pane-effects">
+            <div class="pane-head"><h3>Visual Effects</h3></div>
+            <div class="field-stack">
+              <label>Video Dark Overlay (<span id="fxDarkVal">45%</span>)
+                <input type="range" id="fxDarkRange" min="0" max="0.85" step="0.05" value="0.45" />
+              </label>
+              <label>Text Outline Width (<span id="fxOutlineVal">3.5</span>px)
+                <input type="range" id="fxOutlineRange" min="0" max="12" step="0.5" value="3.5" />
+              </label>
+              <label>Text Shadow (<span id="fxShadowVal">2.0</span>px)
+                <input type="range" id="fxShadowRange" min="0" max="10" step="0.5" value="2" />
+              </label>
+              <label class="chk-row"><input type="checkbox" id="fxBgBox" /> Subtitle Background Box</label>
+            </div>
+          </div>
+
+          <!-- BACKGROUND TAB -->
+          <div class="drawer-pane" id="pane-background">
+            <div class="pane-head"><h3>Background</h3></div>
+            <div class="field-stack">
+              <label>Video Background Mode
+                <select id="videoBgMode">
+                  <option value="original" selected>Original Video</option>
+                  <option value="dark">Original + Dark Overlay</option>
+                  <option value="blur">Blurred Original Video</option>
+                  <option value="solid">Solid Color Background</option>
+                </select>
+              </label>
+              <label>Resize / Fit Mode
+                <select id="fitMode">
+                  <option value="crop" selected>Crop (fill, no stretch)</option>
+                  <option value="fit">Fit (letterbox bars)</option>
+                  <option value="blur_bg">Fit + Blurred BG</option>
+                </select>
+              </label>
+            </div>
+            <div class="swatch-grid" id="bgSwatches">
+              <button type="button" class="swatch active" data-color="#000000" style="background:#000000" title="Black"></button>
+              <button type="button" class="swatch" data-color="#0A192F" style="background:#0A192F" title="Royal Navy"></button>
+              <button type="button" class="swatch" data-color="#06281E" style="background:#06281E" title="Emerald"></button>
+              <button type="button" class="swatch" data-color="#2B0B1B" style="background:#2B0B1B" title="Burgundy"></button>
+              <button type="button" class="swatch" data-color="#1A0B2E" style="background:#1A0B2E" title="Midnight Purple"></button>
+              <button type="button" class="swatch" data-color="#B91C1C" style="background:#B91C1C" title="Red"></button>
+              <button type="button" class="swatch" data-color="#1D4ED8" style="background:#1D4ED8" title="Blue"></button>
+              <button type="button" class="swatch" data-color="#F8FAFC" style="background:#F8FAFC" title="White"></button>
+              <input type="color" id="bgCustomColor" value="#000000" title="Custom background color" />
+            </div>
+          </div>
+
+          <!-- TRANSITIONS TAB -->
+          <div class="drawer-pane" id="pane-transitions">
+            <div class="pane-head"><h3>Subtitle Transitions</h3></div>
+            <div class="field-stack">
+              <label>Fade In / Out
+                <select id="transitionSelect">
+                  <option value="none">None (Instant Cut)</option>
+                  <option value="fade" selected>Soft Fade</option>
+                </select>
+              </label>
+            </div>
+            <div class="empty-tip">Transitions apply smoothly to karaoke subtitle segments on the live Canvas preview and exported video.</div>
           </div>
         </div>
-        <label class="field" id="solidBgBox" style="margin-top:10px;">
-          <span>Solid Background Color</span>
-          <div class="swatches" id="bgSwatches">
-            <button type="button" class="swatch active" data-color="#000000" style="background:#000000"></button>
-            <button type="button" class="swatch" data-color="#FFFFFF" style="background:#FFFFFF"></button>
-            <button type="button" class="swatch" data-color="#B91C1C" style="background:#B91C1C"></button>
-            <button type="button" class="swatch" data-color="#1D4ED8" style="background:#1D4ED8"></button>
-            <button type="button" class="swatch" data-color="#15803D" style="background:#15803D"></button>
-            <input type="color" id="bgCustomColor" value="#000000" />
+      </aside>
+
+      <!-- C. CENTER VIDEO PREVIEW MONITOR -->
+      <section class="monitor-area">
+        <div class="monitor-head">
+          <span>Player</span>
+          <span class="monitor-meta" id="monitorMeta">1920×1080 • 30 FPS</span>
+        </div>
+        <div class="monitor-stage" id="monitorStage">
+          <canvas id="previewCanvas" width="960" height="540"></canvas>
+        </div>
+        <div class="transport-bar">
+          <div class="transport-left">
+            <span class="tc-current" id="tcCurrent">00:00.00</span>
+            <span class="tc-sep">/</span>
+            <span class="tc-total" id="tcTotal">00:00.00</span>
           </div>
-        </label>
-      </div>
-
-      <!-- 5. Text Appearance -->
-      <div class="card">
-        <div class="card-header">
-          <span class="step-num">8</span>
-          <h2>Text Colors &amp; Style</h2>
-        </div>
-        <div class="grid-3">
-          <label class="field">
-            <span>Upcoming</span>
-            <div class="color-row"><input type="color" id="upcomingColor" value="#FFFFFF" /><span id="upcomingHex">#FFF</span></div>
-          </label>
-          <label class="field">
-            <span>Current</span>
-            <div class="color-row"><input type="color" id="currentColor" value="#FFD60A" /><span id="currentHex">#FFD60A</span></div>
-          </label>
-          <label class="field">
-            <span>Sung</span>
-            <div class="color-row"><input type="color" id="sungColor" value="#FFD60A" /><span id="sungHex">#FFD60A</span></div>
-          </label>
-        </div>
-        <div class="grid-2">
-          <label class="field">
-            <span>Font Family</span>
-            <select id="fontFamily">
-              <option value="Noto Nastaliq Urdu">Noto Nastaliq Urdu (اردو)</option>
-              <option value="Noto Naskh Arabic">Noto Naskh Arabic (اردو)</option>
-              <option value="Jameel Noori Nastaleeq">Jameel Noori Nastaleeq (Local)</option>
-              <option value="Noto Sans Devanagari">Noto Sans Devanagari (हिन्दी)</option>
-              <option value="Inter" selected>Inter (English)</option>
-              <option value="Arial">Arial</option>
+          <div class="transport-center">
+            <button type="button" class="tr-btn" id="seekBackBtn" title="Back 2s (←)">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M11 6 3 12l8 6zm9 0-8 6 8 6z"/></svg>
+            </button>
+            <button type="button" class="tr-play-btn" id="playPauseBtn" title="Play / Pause (Space)">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" id="playIcon"><path d="M8 5v14l11-7z"/></svg>
+            </button>
+            <button type="button" class="tr-btn" id="seekFwdBtn" title="Forward 2s (→)">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="m13 6 8 6-8 6zM4 6l8 6-8 6z"/></svg>
+            </button>
+          </div>
+          <div class="transport-right">
+            <select id="previewZoom" class="tb-select" title="Preview Zoom">
+              <option value="fit" selected>Fit</option>
+              <option value="0.75">75%</option>
+              <option value="1">100%</option>
+              <option value="1.25">125%</option>
             </select>
-          </label>
-          <label class="field">
-            <span>Font Size</span>
-            <input type="number" id="fontSize" value="76" min="24" max="160" />
-          </label>
-        </div>
-        <div class="grid-3">
-          <label class="field">
-            <span>Weight</span>
-            <select id="fontBold"><option value="true" selected>Bold</option><option value="false">Regular</option></select>
-          </label>
-          <label class="field">
-            <span>Align</span>
-            <select id="textAlign"><option value="center" selected>Center</option><option value="left">Left</option><option value="right">Right</option></select>
-          </label>
-          <label class="field">
-            <span>Position</span>
-            <select id="verticalPos"><option value="top">Top</option><option value="middle" selected>Middle</option><option value="bottom">Bottom</option></select>
-          </label>
-        </div>
-        <div class="grid-3">
-          <label class="field"><span>Line Space</span><input type="number" id="lineSpacing" value="1.35" min="0.8" max="2.5" step="0.05" /></label>
-          <label class="field"><span>Outline</span><input type="number" id="outlineWidth" value="3.5" min="0" max="12" step="0.5" /></label>
-          <label class="field"><span>Shadow</span><input type="number" id="shadowDepth" value="2" min="0" max="10" step="0.5" /></label>
-        </div>
-      </div>
-
-      <!-- 6. Browser Export -->
-      <div class="card">
-        <div class="card-header">
-          <span class="step-num">10</span>
-          <h2>Export Video (In-Browser)</h2>
-        </div>
-        <label class="checkbox-field" style="margin-bottom:8px;">
-          <input type="checkbox" id="lowResourceMode" />
-          <span>Low-Resource Mode (720p, 24 FPS — easier on RAM/mobile)</span>
-        </label>
-        <div class="export-actions">
-          <button type="button" class="btn btn-accent btn-full" id="exportBtn" disabled>Export Karaoke Video</button>
-          <button type="button" class="btn btn-danger hidden" id="cancelExportBtn">Cancel</button>
-        </div>
-        <div class="progress-wrap hidden" id="exportProgressWrap">
-          <div class="progress-bar"><div class="progress-fill" id="exportProgressFill"></div></div>
-          <div class="progress-meta"><span id="exportProgressText">0%</span><span id="exportEta"></span></div>
-        </div>
-        <div class="status-msg hidden" id="exportStatus"></div>
-        <div class="final-video hidden" id="finalVideoWrap">
-          <video id="finalVideo" controls></video>
-          <a id="downloadLink" class="btn btn-primary btn-full" download>Download Video</a>
-        </div>
-      </div>
-    </section>
-
-    <!-- RIGHT COLUMN -->
-    <section class="stage-col">
-      <div class="card">
-        <div class="card-header">
-          <span class="step-num">9</span>
-          <h2>Live Karaoke Preview (Canvas)</h2>
-          <span class="badge" id="previewLangBadge">EN</span>
-        </div>
-        <div class="stage-shell">
-          <canvas id="previewCanvas" class="stage-canvas" width="960" height="540"></canvas>
-        </div>
-        <div class="transport">
-          <button type="button" class="btn btn-icon" id="playPauseBtn">▶</button>
-          <span class="time-label" id="currentTime">0:00.0</span>
-          <input type="range" id="seekBar" min="0" max="100" value="0" step="0.01" />
-          <span class="time-label" id="totalTime">0:00.0</span>
+            <button type="button" class="tb-icon-btn" id="fullscreenBtn" title="Fullscreen Preview">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+            </button>
+          </div>
         </div>
         <audio id="audioPlayer" preload="metadata" hidden></audio>
         <video id="videoPlayer" preload="metadata" playsinline muted hidden></video>
-      </div>
+      </section>
 
-      <div class="card">
-        <div class="tabs">
-          <button type="button" class="tab-btn active" data-tab="linesTab">4. Edit Lyrics</button>
-          <button type="button" class="tab-btn" data-tab="wordsTab">5. Word Timing Editor</button>
-          <button type="button" class="btn btn-sm" id="addLineBtn" style="margin-left:auto;">+ Add Line</button>
+      <!-- RIGHT INSPECTOR / PROPERTIES PANEL -->
+      <aside class="inspector-panel">
+        <div class="insp-head">
+          <span class="insp-title">Inspector</span>
+          <span class="insp-badge" id="inspBadge">Style</span>
         </div>
-        <div class="tab-panel active" id="linesTab">
-          <div id="linesEditor" class="editor-list">
-            <p class="empty-note">Upload audio/video &amp; transcribe — or click "+ Add Line" to test karaoke right away.</p>
+        <div class="insp-body">
+          <!-- Selected Subtitle Clip Editor -->
+          <div class="insp-group" id="selectedClipGroup">
+            <div class="insp-group-title">Selected Subtitle Segment</div>
+            <textarea id="clipTextInput" class="insp-textarea" rows="2" placeholder="Select a subtitle clip on the timeline to edit text..."></textarea>
+            <div class="grid-2">
+              <label>Start (s)<input type="number" id="clipStartInput" step="0.05" min="0" /></label>
+              <label>End (s)<input type="number" id="clipEndInput" step="0.05" min="0.1" /></label>
+            </div>
+            <div class="btn-row">
+              <button type="button" class="mini-btn" id="inspSplitBtn">Split</button>
+              <button type="button" class="mini-btn" id="inspMergeBtn">Merge Next</button>
+              <button type="button" class="mini-btn danger" id="inspDelBtn">Delete</button>
+            </div>
+          </div>
+
+          <div class="insp-group">
+            <div class="insp-group-title">Typography &amp; Language</div>
+            <label>Font Family
+              <select id="fontFamily">
+                <option value="Noto Nastaliq Urdu">Noto Nastaliq Urdu (اردو)</option>
+                <option value="Noto Naskh Arabic">Noto Naskh Arabic (اردو)</option>
+                <option value="Jameel Noori Nastaleeq">Jameel Noori Nastaleeq (Local)</option>
+                <option value="Noto Sans Devanagari">Noto Sans Devanagari (हिन्दी)</option>
+                <option value="Inter" selected>Inter (English)</option>
+                <option value="Arial">Arial</option>
+              </select>
+            </label>
+            <div class="grid-2">
+              <label>Size (px)<input type="number" id="fontSize" value="76" min="24" max="160" /></label>
+              <label>Weight
+                <select id="fontBold"><option value="true" selected>Bold</option><option value="false">Regular</option></select>
+              </label>
+            </div>
+            <div class="grid-3">
+              <label>Align
+                <select id="textAlign"><option value="center" selected>Center</option><option value="left">Left</option><option value="right">Right</option></select>
+              </label>
+              <label>Pos
+                <select id="verticalPos"><option value="top">Top</option><option value="middle" selected>Middle</option><option value="bottom">Bottom</option></select>
+              </label>
+              <label>Dir
+                <select id="langDir"><option value="en">LTR</option><option value="ur">RTL</option><option value="hi">Hindi</option></select>
+              </label>
+            </div>
+            <label>Line Spacing<input type="number" id="lineSpacing" value="1.35" min="0.8" max="2.5" step="0.05" /></label>
+          </div>
+
+          <div class="insp-group">
+            <div class="insp-group-title">Karaoke Word Colors</div>
+            <div class="color-grid">
+              <label><span>Upcoming</span><input type="color" id="upcomingColor" value="#FFFFFF" /></label>
+              <label><span>Active Word</span><input type="color" id="currentColor" value="#FFD60A" /></label>
+              <label><span>Already Sung</span><input type="color" id="sungColor" value="#FFD60A" /></label>
+              <label><span>Outline</span><input type="color" id="outlineColor" value="#000000" /></label>
+            </div>
+          </div>
+
+          <div class="insp-group">
+            <div class="insp-group-title">Audio Controls</div>
+            <div class="audio-ctrl-row">
+              <button type="button" class="mini-btn" id="muteBtn">Mute</button>
+              <input type="range" id="volumeSlider" min="0" max="1" step="0.05" value="1" />
+              <span id="volumeVal">100%</span>
+            </div>
           </div>
         </div>
-        <div class="tab-panel" id="wordsTab">
-          <div class="word-table-wrap">
-            <table class="word-table">
-              <thead><tr><th>#</th><th>Word</th><th>Start (s)</th><th>End (s)</th><th></th></tr></thead>
-              <tbody id="wordsEditorBody"><tr><td colspan="5" class="empty-note">No words yet.</td></tr></tbody>
-            </table>
+      </aside>
+    </div>
+
+    <!-- D. BOTTOM MULTI-TRACK TIMELINE -->
+    <section class="timeline-panel">
+      <div class="tl-toolbar">
+        <div class="tl-tools-left">
+          <button type="button" class="tl-btn" id="tlSplitBtn" title="Split Subtitle at Playhead (S)">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M20 4 8.12 15.88M14.47 14.48 20 20M8.12 8.12 12 12"/></svg>
+            Split
+          </button>
+          <button type="button" class="tl-btn" id="tlDeleteBtn" title="Delete Selected Clip (Del)">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4h8v2m-9 0v14a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2V6"/></svg>
+            Delete
+          </button>
+          <button type="button" class="tl-btn" id="tlMergeBtn" title="Merge with Next Subtitle">Merge</button>
+          <button type="button" class="tl-btn active" id="tlSnapBtn" title="Toggle Edge Snapping">Snap</button>
+        </div>
+        <div class="tl-tools-right">
+          <button type="button" class="tl-btn" id="tlZoomOutBtn" title="Zoom Out">−</button>
+          <input type="range" id="tlZoomRange" min="30" max="220" value="80" title="Timeline Zoom" />
+          <button type="button" class="tl-btn" id="tlZoomInBtn" title="Zoom In">+</button>
+          <span class="tl-zoom-label" id="tlZoomLabel">80 px/s</span>
+        </div>
+      </div>
+
+      <div class="tl-body">
+        <!-- Fixed Track Headers -->
+        <div class="tl-headers">
+          <div class="tl-ruler-corner"></div>
+          <div class="tl-header"><span>Video</span></div>
+          <div class="tl-header"><span>Audio</span><button type="button" class="hdr-mute" id="hdrMuteBtn" title="Mute/Unmute">🔊</button></div>
+          <div class="tl-header"><span>Subtitles</span></div>
+          <div class="tl-header"><span>Words</span></div>
+          <div class="tl-header"><span>Effects</span></div>
+        </div>
+
+        <!-- Scrollable Multi-Track Canvas Area -->
+        <div class="tl-scroll" id="tlScroll">
+          <div class="tl-stage" id="tlStage">
+            <canvas class="tl-ruler" id="tlRuler" height="24"></canvas>
+            <div class="tl-track" id="trackVideo"></div>
+            <div class="tl-track" id="trackAudio"></div>
+            <div class="tl-track" id="trackSubtitles"></div>
+            <div class="tl-track" id="trackWords"></div>
+            <div class="tl-track" id="trackEffects"></div>
+            <div class="tl-playhead" id="tlPlayhead"><div class="tl-playhead-cap"></div></div>
           </div>
         </div>
       </div>
     </section>
-  </main>
+  </div>
+
+  <!-- EXPORT MODAL -->
+  <div class="modal-backdrop hidden" id="exportModal">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Export Karaoke Video</h3>
+        <button type="button" class="tb-icon-btn" id="closeExportBtn">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="grid-2">
+          <label>Resolution
+            <select id="exportResSelect">
+              <option value="1080" selected>1080p Full HD</option>
+              <option value="720">720p (Low-Resource / Fast)</option>
+            </select>
+          </label>
+          <label>Frame Rate
+            <select id="exportFpsSelect">
+              <option value="30" selected>30 FPS</option>
+              <option value="24">24 FPS (Faster)</option>
+            </select>
+          </label>
+        </div>
+        <div class="export-info-box" id="exportFormatNote">Detecting browser video encoder...</div>
+        <div class="progress-track hidden" id="exportProgressWrap"><div class="progress-fill" id="exportProgressFill"></div></div>
+        <div class="export-meta"><span id="exportProgressText"></span><span id="exportEta"></span></div>
+        <div class="status-note hidden" id="exportStatus"></div>
+        <div class="final-preview hidden" id="finalVideoWrap">
+          <video id="finalVideo" controls></video>
+          <a id="downloadLink" class="export-cta full" download>Download Video</a>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="mini-btn danger hidden" id="cancelExportBtn">Cancel</button>
+        <button type="button" class="export-cta" id="startExportBtn">Start Export</button>
+      </div>
+    </div>
+  </div>
 
   <script type="module" src="./app.js"></script>
 </body>

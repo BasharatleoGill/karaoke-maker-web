@@ -4,23 +4,34 @@ import { decodeTo16kMono, drawMiniWaveform } from "./audio-utils.js";
 import { drawKaraokeFrame, exportKaraokeVideo, isRTLText } from "./exporter.js";
 
 const $ = (id) => document.getElementById(id);
+const PROJECT_STORAGE_KEY = "karaoke_studio_project_v2";
 
 const presetStore = new PresetStore();
 let caps = null;
 let whisperWorker = null;
 let exportAbort = null;
+let waveformCanvasCache = null;
 
 const state = {
-  mediaFile: null,
-  mediaUrl: null,
-  isVideo: false,
-  duration: 0,
-  videoWidth: 0,
-  videoHeight: 0,
-  pcm16k: null,
+  projectName: "Untitled Karaoke Project",
+  mediaItems: [],         // { id, name, type, url, file, duration, width, height }
+  activeMediaId: null,
+  activeVideoId: null,
+  duration: 12,           // fallback timeline duration when no media loaded yet
+  currentTime: 0,
+  isPlaying: false,
   detectedLanguage: "en",
-  lines: [],
-  rafId: null,
+  lines: [],              // [{ id, start, end, text, words: [{id,word,start,end}] }]
+  selectedLineId: null,
+  activePreset: null,
+  zoom: 80,               // px per second
+  snap: true,
+  pcm16k: null,
+  muted: false,
+  volume: 1,
+  previewQuality: "full",
+  previewZoom: "fit",
+  captionMode: "word",
   exportUrl: null,
   settings: {
     aspect_ratio: "16:9",
@@ -45,142 +56,514 @@ const state = {
     fps_mode: "30",
     fps: 30,
   },
+  undoStack: [],
+  redoStack: [],
+  rafId: null,
 };
 
-function fmtTime(sec) {
+function fmtTC(sec) {
   const s = Math.max(0, Number(sec) || 0);
   const m = Math.floor(s / 60);
-  const r = (s % 60).toFixed(1).padStart(4, "0");
-  return `${m}:${r}`;
+  const r = Math.floor(s % 60);
+  const cs = Math.floor((s - Math.floor(s)) * 100);
+  return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}.${String(cs).padStart(2, "0")}`;
+}
+
+function fmtShort(sec) {
+  const s = Math.max(0, Number(sec) || 0);
+  return `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 }
 
 function setStatus(el, msg, type = "") {
+  if (!el) return;
   el.textContent = msg;
-  el.className = "status-msg" + (type ? " " + type : "");
+  el.className = "status-note" + (type ? " " + type : "");
   el.classList.remove("hidden");
 }
 
-function escapeHtml(s) {
-  return String(s || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+function cloneLines(lines) {
+  return JSON.parse(JSON.stringify(lines));
+}
+
+function pushUndo() {
+  state.undoStack.push(cloneLines(state.lines));
+  if (state.undoStack.length > 40) state.undoStack.shift();
+  state.redoStack = [];
+  updateUndoButtons();
+}
+
+function updateUndoButtons() {
+  $("undoBtn").disabled = state.undoStack.length === 0;
+  $("redoBtn").disabled = state.redoStack.length === 0;
+}
+
+function undo() {
+  if (!state.undoStack.length) return;
+  state.redoStack.push(cloneLines(state.lines));
+  state.lines = state.undoStack.pop();
+  updateUndoButtons();
+  refreshAllViews();
+}
+
+function redo() {
+  if (!state.redoStack.length) return;
+  state.undoStack.push(cloneLines(state.lines));
+  state.lines = state.redoStack.pop();
+  updateUndoButtons();
+  refreshAllViews();
+}
+
+function saveProjectLocal() {
+  try {
+    localStorage.setItem(PROJECT_STORAGE_KEY, JSON.stringify({
+      projectName: state.projectName,
+      detectedLanguage: state.detectedLanguage,
+      lines: state.lines,
+      settings: state.settings,
+      activePreset: state.activePreset,
+    }));
+    $("saveStatus").textContent = "Saved locally";
+    setTimeout(() => { $("saveStatus").textContent = "Saved"; }, 1200);
+  } catch (_) {}
+}
+
+function loadProjectLocal() {
+  try {
+    const raw = localStorage.getItem(PROJECT_STORAGE_KEY);
+    if (!raw) return;
+    const data = JSON.parse(raw);
+    if (data.projectName) { state.projectName = data.projectName; $("projectName").value = data.projectName; }
+    if (data.detectedLanguage) state.detectedLanguage = data.detectedLanguage;
+    if (Array.isArray(data.lines) && data.lines.length) state.lines = data.lines;
+    if (data.settings) Object.assign(state.settings, data.settings);
+    if (data.activePreset) state.activePreset = data.activePreset;
+  } catch (_) {}
+}
+
+function recalcDuration() {
+  let maxEnd = 0;
+  for (const m of state.mediaItems) maxEnd = Math.max(maxEnd, m.duration || 0);
+  for (const l of state.lines) maxEnd = Math.max(maxEnd, l.end || 0);
+  state.duration = Math.max(8, maxEnd + 1);
 }
 
 function getPreviewDimensions() {
-  if (state.settings.aspect_ratio === "original" && state.isVideo && state.videoWidth && state.videoHeight) {
-    const scale = Math.min(960 / state.videoWidth, 540 / state.videoHeight, 1);
-    return [Math.round(state.videoWidth * scale), Math.round(state.videoHeight * scale)];
+  const qScale = state.previewQuality === "low" ? 0.5 : state.previewQuality === "half" ? 0.75 : 1;
+  const activeVid = state.mediaItems.find((m) => m.id === state.activeVideoId);
+  let bw = 960, bh = 540;
+  if (state.settings.aspect_ratio === "original" && activeVid?.width && activeVid?.height) {
+    const sc = Math.min(960 / activeVid.width, 540 / activeVid.height, 1);
+    bw = activeVid.width * sc;
+    bh = activeVid.height * sc;
+  } else if (state.settings.aspect_ratio === "9:16") {
+    bw = 405; bh = 720;
   }
-  return state.settings.aspect_ratio === "9:16" ? [405, 720] : [960, 540];
+  return [Math.max(160, Math.round(bw * qScale)), Math.max(160, Math.round(bh * qScale))];
 }
 
-function getExportDimensions() {
-  const low = $("lowResourceMode").checked;
-  if (state.settings.aspect_ratio === "original" && state.isVideo && state.videoWidth && state.videoHeight) {
-    const maxDim = low ? 1280 : 1920;
-    const scale = Math.min(maxDim / Math.max(state.videoWidth, state.videoHeight), 1);
-    const w = Math.round((state.videoWidth * scale) / 2) * 2;
-    const h = Math.round((state.videoHeight * scale) / 2) * 2;
-    return [Math.max(2, w), Math.max(2, h)];
-  }
-  if (state.settings.aspect_ratio === "9:16") return low ? [720, 1280] : [1080, 1920];
-  return low ? [1280, 720] : [1920, 1080];
-}
-
-function renderPreviewFrame() {
+function renderPreview() {
   const canvas = $("previewCanvas");
   const [cw, ch] = getPreviewDimensions();
   if (canvas.width !== cw || canvas.height !== ch) {
     canvas.width = cw;
     canvas.height = ch;
   }
+  const zoom = state.previewZoom;
+  canvas.style.transform = zoom === "fit" ? "" : `scale(${zoom})`;
+
   const ctx = canvas.getContext("2d");
-  const t = $("audioPlayer").currentTime || 0;
+  const activeVid = state.mediaItems.find((m) => m.id === state.activeVideoId);
   drawKaraokeFrame(
-    ctx, cw, ch, t,
+    ctx, cw, ch, state.currentTime,
     state.lines, state.detectedLanguage, state.settings,
-    state.isVideo ? $("videoPlayer") : null
+    activeVid ? $("videoPlayer") : null
   );
-  $("previewLangBadge").textContent = (state.detectedLanguage || "en").toUpperCase();
+
+  $("tcCurrent").textContent = fmtTC(state.currentTime);
+  $("tcTotal").textContent = fmtTC(state.duration);
+  $("monitorMeta").textContent = `${state.settings.aspect_ratio === "9:16" ? "1080×1920" : state.settings.aspect_ratio === "original" && activeVid ? `${activeVid.width}×${activeVid.height}` : "1920×1080"} • ${state.settings.fps} FPS`;
+  updatePlayheadUI();
+  updateWordHighlightUI();
 }
 
-function tick() {
+function seekTo(sec) {
+  state.currentTime = Math.max(0, Math.min(state.duration, Number(sec) || 0));
   const audio = $("audioPlayer");
   const video = $("videoPlayer");
-  $("currentTime").textContent = fmtTime(audio.currentTime);
-  if (!$("seekBar").matches(":active")) $("seekBar").value = audio.currentTime;
-  if (state.isVideo && Math.abs(video.currentTime - audio.currentTime) > 0.15) {
-    video.currentTime = Math.min(audio.currentTime, video.duration || audio.currentTime);
+  if (audio.src && Math.abs(audio.currentTime - state.currentTime) > 0.05) {
+    audio.currentTime = Math.min(state.currentTime, audio.duration || state.currentTime);
   }
-  renderPreviewFrame();
-  if (!audio.paused && !audio.ended) {
-    state.rafId = requestAnimationFrame(tick);
+  if (video.src && Math.abs(video.currentTime - state.currentTime) > 0.05) {
+    video.currentTime = Math.min(state.currentTime, video.duration || state.currentTime);
   }
+  renderPreview();
 }
 
-async function initCapabilities() {
-  caps = await detectCapabilities();
-  const pG = $("pillWebGPU");
-  pG.textContent = caps.webGPU ? "WebGPU Ready" : "WASM CPU";
-  pG.classList.add(caps.webGPU ? "ok" : "warn");
-
-  const pWC = $("pillWebCodecs");
-  pWC.textContent = caps.webCodecs ? "WebCodecs" : "No WebCodecs";
-  pWC.classList.add(caps.webCodecs ? "ok" : "warn");
-
-  const pEx = $("pillExport");
-  pEx.textContent = caps.bestExportMime ? `Export: ${caps.bestExportExt.toUpperCase()}` : "Export N/A";
-  pEx.classList.add(caps.bestExportExt === "mp4" ? "ok" : "warn");
-
-  const pRam = $("pillRAM");
-  pRam.textContent = caps.deviceMemoryGB ? `RAM ~${caps.deviceMemoryGB} GB` : "RAM Unknown";
-  if (caps.recommendLowResource) {
-    $("lowResourceMode").checked = true;
-    $("modelSelect").value = "Xenova/whisper-tiny";
-  }
-
-  if (caps.webGPU) {
-    const opt = document.createElement("option");
-    opt.value = "webgpu";
-    opt.textContent = "WebGPU (GPU accelerated)";
-    $("deviceSelect").prepend(opt);
-    $("deviceSelect").value = "webgpu";
-  }
-
-  if (caps.bestExportExt === "mp4") {
-    $("exportBtn").textContent = "Export Karaoke MP4";
-  } else if (caps.bestExportExt === "webm") {
-    $("exportBtn").textContent = "Export Karaoke WebM (MP4 unsupported in this browser)";
+function playLoop() {
+  if (!state.isPlaying) return;
+  const audio = $("audioPlayer");
+  if (audio.src && !audio.paused) {
+    state.currentTime = audio.currentTime;
   } else {
-    $("exportBtn").textContent = "MediaRecorder Unavailable";
+    state.currentTime += 1 / 60;
+    if (state.currentTime >= state.duration) {
+      pausePlayback();
+      state.currentTime = 0;
+    }
+  }
+  renderPreview();
+  state.rafId = requestAnimationFrame(playLoop);
+}
+
+function startPlayback() {
+  if (state.isPlaying) return;
+  state.isPlaying = true;
+  $("playIcon").innerHTML = '<rect x="6" y="5" width="4" height="14"/><rect x="14" y="5" width="4" height="14"/>';
+  const audio = $("audioPlayer");
+  const video = $("videoPlayer");
+  if (audio.src) {
+    audio.currentTime = Math.min(state.currentTime, audio.duration || state.currentTime);
+    audio.play().catch(() => {});
+  }
+  if (video.src) {
+    video.currentTime = Math.min(state.currentTime, video.duration || state.currentTime);
+    video.play().catch(() => {});
+  }
+  playLoop();
+}
+
+function pausePlayback() {
+  state.isPlaying = false;
+  $("playIcon").innerHTML = '<path d="M8 5v14l11-7z"/>';
+  cancelAnimationFrame(state.rafId);
+  $("audioPlayer").pause();
+  $("videoPlayer").pause();
+}
+
+function updatePlayheadUI() {
+  $("tlPlayhead").style.left = `${state.currentTime * state.zoom}px`;
+}
+
+function updateWordHighlightUI() {
+  const t = state.currentTime;
+  document.querySelectorAll(".clip-word").forEach((el) => {
+    const s = Number(el.dataset.start);
+    const e = Number(el.dataset.end);
+    el.classList.toggle("current", t >= s && t <= e);
+    el.classList.toggle("sung", t > e);
+  });
+}
+
+function renderRuler(totalWidth) {
+  const canvas = $("tlRuler");
+  canvas.width = Math.max(totalWidth, 800);
+  canvas.height = 24;
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#101012";
+  ctx.fillRect(0, 0, canvas.width, 24);
+  ctx.strokeStyle = "#34302d";
+  ctx.fillStyle = "#8b9098";
+  ctx.font = "10px 'JetBrains Mono', monospace";
+
+  const stepSec = state.zoom >= 120 ? 1 : state.zoom >= 55 ? 2 : 5;
+  for (let s = 0; s <= Math.ceil(state.duration) + 2; s += stepSec) {
+    const x = s * state.zoom;
+    ctx.beginPath();
+    ctx.moveTo(x, 12);
+    ctx.lineTo(x, 24);
+    ctx.stroke();
+    ctx.fillText(fmtShort(s), x + 3, 10);
   }
 }
 
-function refreshPresetsUI(selectName = null) {
-  const all = presetStore.getAll();
-  const names = Object.keys(all);
-  const sel = $("presetSelect");
-  sel.innerHTML = "";
-  for (const n of names) {
-    const opt = document.createElement("option");
-    opt.value = n;
-    opt.textContent = presetStore.isBuiltin(n) ? n : `★ ${n}`;
-    sel.appendChild(opt);
+function snapTime(val, ignoreLineId = null) {
+  if (!state.snap) return val;
+  const threshold = 8 / state.zoom; // 8px snap window
+  const targets = [0, state.currentTime];
+  for (const l of state.lines) {
+    if (l.id === ignoreLineId) continue;
+    targets.push(l.start, l.end);
   }
-  $("presetCountBadge").textContent = String(names.length);
-  const target = selectName && all[selectName]
-    ? selectName
-    : (presetStore.lastUsed && all[presetStore.lastUsed] ? presetStore.lastUsed : names[0]);
-  if (target) {
-    sel.value = target;
-    $("presetDesc").textContent = all[target]?.description || "";
+  for (const tgt of targets) {
+    if (Math.abs(val - tgt) <= threshold) return tgt;
+  }
+  return val;
+}
+
+function attachClipDrag(el, line, mode) {
+  el.onmousedown = (ev) => {
+    ev.stopPropagation();
+    selectLine(line.id);
+    const startX = ev.clientX;
+    const origStart = line.start;
+    const origEnd = line.end;
+    const origDur = Math.max(0.25, origEnd - origStart);
+    const origWords = cloneLines(line.words || []);
+    let changed = false;
+
+    const onMove = (e) => {
+      const dx = e.clientX - startX;
+      const dt = dx / state.zoom;
+      if (Math.abs(dx) > 2 && !changed) { pushUndo(); changed = true; }
+      if (!changed) return;
+
+      if (mode === "move") {
+        let newStart = Math.max(0, snapTime(origStart + dt, line.id));
+        const shift = newStart - origStart;
+        line.start = Number(newStart.toFixed(3));
+        line.end = Number((origEnd + shift).toFixed(3));
+        line.words = origWords.map((w) => ({
+          ...w,
+          start: Number((w.start + shift).toFixed(3)),
+          end: Number((w.end + shift).toFixed(3)),
+        }));
+      } else if (mode === "left") {
+        const newStart = Math.max(0, Math.min(origEnd - 0.25, snapTime(origStart + dt, line.id)));
+        line.start = Number(newStart.toFixed(3));
+        redistributeWords(line);
+      } else if (mode === "right") {
+        const newEnd = Math.max(origStart + 0.25, snapTime(origEnd + dt, line.id));
+        line.end = Number(newEnd.toFixed(3));
+        redistributeWords(line);
+      }
+      renderTimeline();
+      renderSubtitleList();
+      syncInspectorFromSelected();
+      renderPreview();
+    };
+
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      if (changed) saveProjectLocal();
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+}
+
+function redistributeWords(line) {
+  const toks = (line.text || "").split(/\s+/).filter(Boolean);
+  if (!toks.length) { line.words = []; return; }
+  const dur = Math.max(0.2, line.end - line.start);
+  const step = dur / toks.length;
+  line.words = toks.map((w, i) => ({
+    id: i,
+    word: w,
+    start: Number((line.start + i * step).toFixed(3)),
+    end: Number((line.start + (i + 1) * step).toFixed(3)),
+  }));
+}
+
+function renderTimeline() {
+  recalcDuration();
+  const totalWidth = Math.max(Math.ceil((state.duration + 2) * state.zoom), $("tlScroll").clientWidth || 800);
+  $("tlStage").style.width = `${totalWidth}px`;
+  renderRuler(totalWidth);
+
+  // 1. Video track
+  const tv = $("trackVideo");
+  tv.innerHTML = "";
+  const vid = state.mediaItems.find((m) => m.id === state.activeVideoId);
+  if (vid) {
+    const c = document.createElement("div");
+    c.className = "clip clip-video";
+    c.style.left = "0px";
+    c.style.width = `${Math.max(40, (vid.duration || state.duration) * state.zoom)}px`;
+    c.textContent = `🎬 ${vid.name}`;
+    tv.appendChild(c);
+  }
+
+  // 2. Audio track with real waveform canvas
+  const ta = $("trackAudio");
+  ta.innerHTML = "";
+  const aud = state.mediaItems.find((m) => m.id === state.activeMediaId);
+  if (aud) {
+    const wPx = Math.max(60, (aud.duration || state.duration) * state.zoom);
+    const c = document.createElement("div");
+    c.className = "clip clip-audio";
+    c.style.left = "0px";
+    c.style.width = `${wPx}px`;
+    const wf = document.createElement("canvas");
+    wf.width = Math.min(2400, Math.round(wPx));
+    wf.height = 30;
+    if (state.pcm16k) drawMiniWaveform(wf, state.pcm16k);
+    c.appendChild(wf);
+    ta.appendChild(c);
+  }
+
+  // 3. Subtitle segment track (draggable & trimmable!)
+  const ts = $("trackSubtitles");
+  ts.innerHTML = "";
+  for (const line of state.lines) {
+    const c = document.createElement("div");
+    c.className = "clip clip-sub" + (line.id === state.selectedLineId ? " selected" : "") + (isRTLText(line.text, state.detectedLanguage) ? " rtl" : "");
+    c.style.left = `${line.start * state.zoom}px`;
+    c.style.width = `${Math.max(24, (line.end - line.start) * state.zoom)}px`;
+    c.textContent = line.text;
+    c.title = `${fmtTC(line.start)} → ${fmtTC(line.end)}: ${line.text}`;
+
+    const hL = document.createElement("div");
+    hL.className = "clip-handle left";
+    const hR = document.createElement("div");
+    hR.className = "clip-handle right";
+    c.append(hL, hR);
+
+    attachClipDrag(c, line, "move");
+    attachClipDrag(hL, line, "left");
+    attachClipDrag(hR, line, "right");
+    ts.appendChild(c);
+  }
+
+  // 4. Karaoke word track
+  const tw = $("trackWords");
+  tw.innerHTML = "";
+  for (const line of state.lines) {
+    for (const w of line.words || []) {
+      const chip = document.createElement("div");
+      chip.className = "clip clip-word";
+      chip.dataset.start = w.start;
+      chip.dataset.end = w.end;
+      chip.style.left = `${w.start * state.zoom}px`;
+      chip.style.width = `${Math.max(18, (w.end - w.start) * state.zoom - 2)}px`;
+      chip.textContent = w.word;
+      chip.title = `${w.word} (${w.start.toFixed(2)}s - ${w.end.toFixed(2)}s)`;
+      chip.onclick = (e) => { e.stopPropagation(); seekTo(w.start); };
+      tw.appendChild(chip);
+    }
+  }
+
+  // 5. Effects / overlay track
+  const tf = $("trackEffects");
+  tf.innerHTML = "";
+  const fx = document.createElement("div");
+  fx.className = "clip clip-fx";
+  fx.style.left = "0px";
+  fx.style.width = `${Math.max(80, state.duration * state.zoom)}px`;
+  fx.textContent = `BG: ${state.settings.video_bg_mode} • ${state.settings.fit_mode} • Preset: ${state.activePreset || "Custom"}`;
+  tf.appendChild(fx);
+
+  updatePlayheadUI();
+  updateWordHighlightUI();
+}
+
+function renderSubtitleList() {
+  const pane = $("subtitleListPane");
+  if (!state.lines.length) {
+    pane.innerHTML = `<div class="empty-tip">Import media and run Auto-Generate Subtitles, or click <strong>+ Line</strong>.</div>`;
+    return;
+  }
+  pane.innerHTML = "";
+  for (const line of state.lines) {
+    const item = document.createElement("div");
+    item.className = "sub-item" + (line.id === state.selectedLineId ? " selected" : "");
+    item.innerHTML = `
+      <span class="sub-item-tc">${fmtTC(line.start)} → ${fmtTC(line.end)}</span>
+      <span class="sub-item-txt ${isRTLText(line.text, state.detectedLanguage) ? "rtl" : ""}">${line.text}</span>
+    `;
+    item.onclick = () => { selectLine(line.id); seekTo(line.start); };
+    pane.appendChild(item);
+  }
+}
+
+function renderMediaLibrary() {
+  const lib = $("mediaLibrary");
+  lib.innerHTML = "";
+  for (const item of state.mediaItems) {
+    const card = document.createElement("div");
+    card.className = "media-card";
+    card.innerHTML = `
+      <div class="media-thumb ${item.type === "video" ? "vid" : ""}">${item.type === "video" ? "🎬" : item.type === "image" ? "🖼" : "♫"}</div>
+      <div class="media-name" title="${item.name}">${item.name}</div>
+      <div class="media-dur">${fmtShort(item.duration)}</div>
+    `;
+    card.onclick = () => activateMedia(item.id);
+    lib.appendChild(card);
+  }
+}
+
+function selectLine(id) {
+  state.selectedLineId = id;
+  syncInspectorFromSelected();
+  renderSubtitleList();
+  renderTimeline();
+}
+
+function syncInspectorFromSelected() {
+  const line = state.lines.find((l) => l.id === state.selectedLineId);
+  const ta = $("clipTextInput");
+  const st = $("clipStartInput");
+  const en = $("clipEndInput");
+  if (!line) {
+    ta.value = "";
+    st.value = "";
+    en.value = "";
+    ta.disabled = st.disabled = en.disabled = true;
+    return;
+  }
+  ta.disabled = st.disabled = en.disabled = false;
+  ta.value = line.text;
+  ta.classList.toggle("rtl", isRTLText(line.text, state.detectedLanguage));
+  st.value = line.start.toFixed(2);
+  en.value = line.end.toFixed(2);
+}
+
+function syncControlsFromSettings() {
+  const s = state.settings;
+  $("topAspectSelect").value = s.aspect_ratio;
+  $("videoBgMode").value = s.video_bg_mode;
+  $("fitMode").value = s.fit_mode;
+  $("fxDarkRange").value = s.dark_opacity;
+  $("fxDarkVal").textContent = `${Math.round(s.dark_opacity * 100)}%`;
+  $("fxOutlineRange").value = s.outline_width;
+  $("fxOutlineVal").textContent = String(s.outline_width);
+  $("fxShadowRange").value = s.shadow_depth;
+  $("fxShadowVal").textContent = String(s.shadow_depth);
+  $("bgCustomColor").value = s.bg_color;
+  $("upcomingColor").value = s.upcoming_color;
+  $("currentColor").value = s.current_color;
+  $("sungColor").value = s.sung_color;
+  $("outlineColor").value = s.outline_color;
+  if ([...$("fontFamily").options].some((o) => o.value === s.font_family)) $("fontFamily").value = s.font_family;
+  $("fontSize").value = s.font_size;
+  $("fontBold").value = String(s.bold);
+  $("textAlign").value = s.text_align;
+  $("verticalPos").value = s.vertical_position;
+  $("lineSpacing").value = s.line_spacing;
+  $("langDir").value = state.detectedLanguage;
+}
+
+function renderPresetGrid() {
+  const all = presetStore.getAll();
+  const grid = $("presetGrid");
+  grid.innerHTML = "";
+  const names = Object.keys(all);
+  $("presetCount").textContent = String(names.length);
+
+  for (const name of names) {
+    const p = all[name];
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = "preset-card" + (state.activePreset === name ? " active" : "");
+    card.title = p.description || name;
+    card.innerHTML = `
+      <div class="preset-swatch" style="background:${p.bg_color || "#000"}; color:${p.upcoming_color || "#fff"};">
+        <span>Aa</span>&nbsp;<span style="color:${p.current_color || p.sung_color || "#ffd60a"};">Aa</span>
+      </div>
+      <div class="preset-name">${presetStore.isBuiltin(name) ? name : "★ " + name}</div>
+    `;
+    card.onclick = () => applyPreset(name);
+    grid.appendChild(card);
   }
 }
 
 function applyPreset(name) {
   const p = presetStore.get(name);
   if (!p) return;
+  state.activePreset = name;
   const s = state.settings;
-  s.aspect_ratio = (p.aspect_ratio === "original" && !state.isVideo) ? "16:9" : (p.aspect_ratio || s.aspect_ratio);
-  s.video_bg_mode = state.isVideo ? (p.video_bg_mode || "original") : "solid";
+  s.aspect_ratio = (p.aspect_ratio === "original" && !state.activeVideoId) ? "16:9" : (p.aspect_ratio || s.aspect_ratio);
+  s.video_bg_mode = state.activeVideoId ? (p.video_bg_mode || "original") : "solid";
   s.fit_mode = p.fit_mode || s.fit_mode;
   s.dark_opacity = p.dark_opacity ?? s.dark_opacity;
   s.bg_color = p.bg_color || s.bg_color;
@@ -195,170 +578,165 @@ function applyPreset(name) {
   s.text_align = p.text_align || s.text_align;
   s.vertical_position = p.vertical_position || s.vertical_position;
   s.line_spacing = p.line_spacing ?? s.line_spacing;
-  // Map local Windows fonts smoothly to web fonts in browser
-  let font = p.font_family || s.font_family;
-  if (state.detectedLanguage === "ur") font = "Noto Nastaliq Urdu";
-  else if (state.detectedLanguage === "hi") font = "Noto Sans Devanagari";
-  else if (font === "Arial") font = "Inter";
-  s.font_family = font;
+  if (state.detectedLanguage === "ur") s.font_family = "Noto Nastaliq Urdu";
+  else if (state.detectedLanguage === "hi") s.font_family = "Noto Sans Devanagari";
+  else s.font_family = p.font_family === "Arial" ? "Inter" : (p.font_family || s.font_family);
 
-  // Sync controls
-  document.querySelectorAll("#aspectGroup .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.aspect === s.aspect_ratio));
-  $("videoBgMode").value = s.video_bg_mode;
-  $("fitMode").value = s.fit_mode;
-  $("darkOpacity").value = s.dark_opacity;
-  $("darkOpacityVal").textContent = `${Math.round(s.dark_opacity * 100)}%`;
-  $("bgCustomColor").value = s.bg_color;
-  $("upcomingColor").value = s.upcoming_color;
-  $("upcomingHex").textContent = s.upcoming_color.toUpperCase();
-  $("currentColor").value = s.current_color;
-  $("currentHex").textContent = s.current_color.toUpperCase();
-  $("sungColor").value = s.sung_color;
-  $("sungHex").textContent = s.sung_color.toUpperCase();
-  if ([...$("fontFamily").options].some((o) => o.value === font)) $("fontFamily").value = font;
-  $("fontSize").value = s.font_size;
-  $("fontBold").value = String(s.bold);
-  $("textAlign").value = s.text_align;
-  $("verticalPos").value = s.vertical_position;
-  $("lineSpacing").value = s.line_spacing;
-  $("outlineWidth").value = s.outline_width;
-  $("shadowDepth").value = s.shadow_depth;
-  $("presetDesc").textContent = p.description || "";
-  $("solidBgBox").classList.toggle("hidden", state.isVideo && s.video_bg_mode !== "solid");
   presetStore.setLastUsed(name);
-  renderPreviewFrame();
-  setStatus($("presetStatus"), `Applied preset: ${name}`, "ok");
+  syncControlsFromSettings();
+  renderPresetGrid();
+  renderTimeline();
+  renderPreview();
+  saveProjectLocal();
+  setStatus($("presetStatus"), `Applied: ${name}`, "ok");
 }
 
-function renderLinesEditor() {
-  const el = $("linesEditor");
-  if (!state.lines.length) {
-    el.innerHTML = `<p class="empty-note">Upload audio/video &amp; transcribe — or click "+ Add Line" to test karaoke right away.</p>`;
-    return;
+function addLineAtPlayhead(lang = null) {
+  pushUndo();
+  const useLang = lang || state.detectedLanguage || "en";
+  if (lang) {
+    state.detectedLanguage = lang;
+    if (lang === "ur") state.settings.font_family = "Noto Nastaliq Urdu";
+    else if (lang === "hi") state.settings.font_family = "Noto Sans Devanagari";
+    else state.settings.font_family = "Inter";
+    syncControlsFromSettings();
   }
-  el.innerHTML = "";
-  state.lines.forEach((line, idx) => {
-    const row = document.createElement("div");
-    row.className = "line-row";
-    const t = document.createElement("span");
-    t.className = "line-time";
-    t.textContent = fmtTime(line.start);
-    t.onclick = () => { $("audioPlayer").currentTime = line.start; renderPreviewFrame(); };
-
-    const inp = document.createElement("input");
-    inp.value = line.text;
-    if (isRTLText(line.text, state.detectedLanguage)) inp.classList.add("rtl");
-    inp.onchange = () => {
-      line.text = inp.value.trim();
-      const toks = line.text.split(/\s+/).filter(Boolean);
-      const dur = Math.max(0.2, line.end - line.start);
-      const step = dur / Math.max(1, toks.length);
-      line.words = toks.map((tok, i) => ({
-        id: i, word: tok,
-        start: Number((line.start + i * step).toFixed(3)),
-        end: Number((line.start + (i + 1) * step).toFixed(3)),
-      }));
-      renderWordsEditor();
-      renderPreviewFrame();
-    };
-
-    const del = document.createElement("button");
-    del.className = "btn btn-sm";
-    del.textContent = "✕";
-    del.onclick = () => { state.lines.splice(idx, 1); renderLinesEditor(); renderWordsEditor(); renderPreviewFrame(); };
-    row.append(t, inp, del);
-    el.appendChild(row);
-  });
+  const text = useLang === "ur" ? "دل کی بات زبان پر" : useLang === "hi" ? "दिल की बात जुबान पर" : "Sing along with me";
+  const start = Number(Math.max(0, state.currentTime).toFixed(2));
+  const end = Number((start + 3.0).toFixed(2));
+  const id = Date.now() + Math.floor(Math.random() * 1000);
+  const line = { id, start, end, text, words: [] };
+  redistributeWords(line);
+  state.lines.push(line);
+  state.lines.sort((a, b) => a.start - b.start);
+  selectLine(id);
+  refreshAllViews();
+  saveProjectLocal();
 }
 
-function renderWordsEditor() {
-  const tbody = $("wordsEditorBody");
-  const flat = [];
-  state.lines.forEach((line) => (line.words || []).forEach((w) => flat.push({ line, w })));
-  if (!flat.length) {
-    tbody.innerHTML = `<tr><td colspan="5" class="empty-note">No words yet.</td></tr>`;
-    return;
-  }
-  tbody.innerHTML = "";
-  flat.forEach(({ line, w }, i) => {
-    const tr = document.createElement("tr");
-    tr.innerHTML = `
-      <td>${i + 1}</td>
-      <td><input type="text" class="wt" value="${escapeHtml(w.word)}" dir="${isRTLText(w.word, state.detectedLanguage) ? "rtl" : "ltr"}" /></td>
-      <td><input type="number" class="ws" step="0.05" value="${Number(w.start).toFixed(2)}" /></td>
-      <td><input type="number" class="we" step="0.05" value="${Number(w.end).toFixed(2)}" /></td>
-      <td><button type="button" class="btn btn-sm seek">▶</button></td>
-    `;
-    tr.querySelector(".wt").onchange = (e) => { w.word = e.target.value.trim(); line.text = line.words.map((x) => x.word).join(" "); renderLinesEditor(); renderPreviewFrame(); };
-    tr.querySelector(".ws").onchange = (e) => { w.start = Math.max(0, Number(e.target.value) || 0); renderPreviewFrame(); };
-    tr.querySelector(".we").onchange = (e) => { w.end = Math.max(w.start + 0.05, Number(e.target.value) || 0.1); renderPreviewFrame(); };
-    tr.querySelector(".seek").onclick = () => { $("audioPlayer").currentTime = w.start; renderPreviewFrame(); };
-    tbody.appendChild(tr);
-  });
-}
+function splitSelectedAtPlayhead() {
+  const idx = state.lines.findIndex((l) => l.id === state.selectedLineId);
+  if (idx < 0) return;
+  const line = state.lines[idx];
+  const t = state.currentTime;
+  if (t <= line.start + 0.2 || t >= line.end - 0.2) return;
+  pushUndo();
 
-async function handleFile(file) {
-  if (!file) return;
-  // Clean previous object URL to free RAM
-  if (state.mediaUrl) URL.revokeObjectURL(state.mediaUrl);
-  state.pcm16k = null;
-  state.mediaFile = file;
-  state.mediaUrl = URL.createObjectURL(file);
-  state.isVideo = file.type.startsWith("video/") || /\.(mp4|mkv|mov|avi|webm)$/i.test(file.name);
+  const words = line.words || [];
+  let splitIdx = words.findIndex((w) => w.start >= t);
+  if (splitIdx <= 0) splitIdx = Math.max(1, Math.floor(words.length / 2));
 
-  $("fileName").textContent = file.name;
-  $("fileInfo").classList.remove("hidden");
-  $("mediaTypeBadge").textContent = state.isVideo ? "VIDEO" : "AUDIO";
-  $("mediaTypeBadge").classList.remove("hidden");
-  $("videoOptionsBox").classList.toggle("hidden", !state.isVideo);
-  $("aspectOriginalBtn").classList.toggle("hidden", !state.isVideo);
-
-  const audio = $("audioPlayer");
-  const video = $("videoPlayer");
-  audio.src = state.mediaUrl;
-  if (state.isVideo) {
-    video.src = state.mediaUrl;
-    state.settings.video_bg_mode = "original";
-    $("videoBgMode").value = "original";
-    state.settings.aspect_ratio = "original";
-    video.onloadedmetadata = () => {
-      state.videoWidth = video.videoWidth;
-      state.videoHeight = video.videoHeight;
-      $("origResLabel").textContent = `${video.videoWidth}×${video.videoHeight}`;
-      document.querySelectorAll("#aspectGroup .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.aspect === "original"));
-      renderPreviewFrame();
-    };
-  } else {
-    video.src = "";
-    state.settings.video_bg_mode = "solid";
-  }
-
-  audio.onloadedmetadata = () => {
-    state.duration = audio.duration || 0;
-    $("seekBar").max = state.duration || 100;
-    $("totalTime").textContent = fmtTime(state.duration);
-    $("fileMeta").textContent = `${fmtTime(state.duration)} • ${(file.size / 1024 / 1024).toFixed(2)} MB`;
-    $("transcribeBtn").disabled = false;
-    $("exportBtn").disabled = !caps?.bestExportMime || !state.lines.length;
-    renderPreviewFrame();
+  const leftWords = words.slice(0, splitIdx);
+  const rightWords = words.slice(splitIdx);
+  const newLine = {
+    id: Date.now(),
+    start: Number(t.toFixed(3)),
+    end: line.end,
+    text: rightWords.map((w) => w.word).join(" ") || line.text,
+    words: rightWords.length ? rightWords : [],
   };
+  line.end = Number(t.toFixed(3));
+  line.text = leftWords.map((w) => w.word).join(" ") || line.text;
+  line.words = leftWords.length ? leftWords : [];
+  if (!line.words.length) redistributeWords(line);
+  if (!newLine.words.length) redistributeWords(newLine);
 
-  $("solidBgBox").classList.toggle("hidden", state.isVideo && state.settings.video_bg_mode !== "solid");
+  state.lines.splice(idx + 1, 0, newLine);
+  selectLine(newLine.id);
+  refreshAllViews();
+  saveProjectLocal();
+}
 
-  // Decode audio locally for waveform visualizer (and cached for Whisper)
-  try {
-    const decoded = await decodeTo16kMono(file, (m) => setStatus($("transcribeStatus"), m));
-    state.pcm16k = decoded.pcm;
-    $("waveformCanvas").classList.remove("hidden");
-    drawMiniWaveform($("waveformCanvas"), decoded.pcm);
-    $("transcribeStatus").classList.add("hidden");
-  } catch (err) {
-    setStatus($("transcribeStatus"), `Audio decode note: ${err.message}`, "err");
+function mergeSelectedWithNext() {
+  const idx = state.lines.findIndex((l) => l.id === state.selectedLineId);
+  if (idx < 0 || idx >= state.lines.length - 1) return;
+  pushUndo();
+  const a = state.lines[idx];
+  const b = state.lines[idx + 1];
+  a.end = Math.max(a.end, b.end);
+  a.text = `${a.text} ${b.text}`.trim();
+  a.words = [...(a.words || []), ...(b.words || [])];
+  state.lines.splice(idx + 1, 1);
+  refreshAllViews();
+  saveProjectLocal();
+}
+
+function deleteSelectedLine() {
+  const idx = state.lines.findIndex((l) => l.id === state.selectedLineId);
+  if (idx < 0) return;
+  pushUndo();
+  state.lines.splice(idx, 1);
+  state.selectedLineId = state.lines[0]?.id ?? null;
+  refreshAllViews();
+  saveProjectLocal();
+}
+
+function refreshAllViews() {
+  renderMediaLibrary();
+  renderSubtitleList();
+  renderTimeline();
+  syncInspectorFromSelected();
+  renderPreview();
+}
+
+async function importFiles(fileList) {
+  for (const file of Array.from(fileList || [])) {
+    const isVideo = file.type.startsWith("video/") || /\.(mp4|mkv|mov|avi|webm)$/i.test(file.name);
+    const isImage = file.type.startsWith("image/");
+    const type = isVideo ? "video" : isImage ? "image" : "audio";
+    const url = URL.createObjectURL(file);
+    const item = {
+      id: "m_" + Date.now() + "_" + Math.floor(Math.random() * 10000),
+      name: file.name, type, url, file, duration: 0, width: 0, height: 0,
+    };
+    state.mediaItems.push(item);
+    await activateMedia(item.id);
   }
+}
+
+async function activateMedia(id) {
+  const item = state.mediaItems.find((m) => m.id === id);
+  if (!item) return;
+
+  if (item.type === "video") {
+    state.activeVideoId = item.id;
+    state.activeMediaId = item.id;
+    state.settings.video_bg_mode = "original";
+    const vid = $("videoPlayer");
+    const aud = $("audioPlayer");
+    vid.src = item.url;
+    aud.src = item.url;
+    await new Promise((r) => { vid.onloadedmetadata = r; vid.onerror = r; });
+    item.duration = vid.duration || 0;
+    item.width = vid.videoWidth || 0;
+    item.height = vid.videoHeight || 0;
+  } else if (item.type === "audio") {
+    state.activeMediaId = item.id;
+    const aud = $("audioPlayer");
+    aud.src = item.url;
+    await new Promise((r) => { aud.onloadedmetadata = r; aud.onerror = r; });
+    item.duration = aud.duration || 0;
+  }
+
+  $("transcribeBtn").disabled = !(item.type === "audio" || item.type === "video");
+
+  if (item.type === "audio" || item.type === "video") {
+    try {
+      const dec = await decodeTo16kMono(item.file, (m) => setStatus($("transcribeStatus"), m));
+      state.pcm16k = dec.pcm;
+      if (!item.duration) item.duration = dec.duration;
+      $("transcribeStatus").classList.add("hidden");
+    } catch (err) {
+      setStatus($("transcribeStatus"), `Audio decode note: ${err.message}`, "err");
+    }
+  }
+  syncControlsFromSettings();
+  refreshAllViews();
 }
 
 async function runTranscribe() {
-  if (!state.mediaFile) return;
+  const media = state.mediaItems.find((m) => m.id === state.activeMediaId);
+  if (!media) return;
   $("transcribeBtn").disabled = true;
   $("cancelTranscribeBtn").classList.remove("hidden");
   $("trProgressWrap").classList.remove("hidden");
@@ -366,37 +744,34 @@ async function runTranscribe() {
 
   try {
     if (!state.pcm16k) {
-      const dec = await decodeTo16kMono(state.mediaFile, (m) => setStatus($("transcribeStatus"), m));
+      const dec = await decodeTo16kMono(media.file, (m) => setStatus($("transcribeStatus"), m));
       state.pcm16k = dec.pcm;
     }
-
     if (whisperWorker) whisperWorker.terminate();
     whisperWorker = new Worker("./whisper-worker.js", { type: "module" });
 
     whisperWorker.onmessage = (e) => {
       const { type, message, progress, result } = e.data || {};
-      if (type === "status") {
-        setStatus($("transcribeStatus"), message);
-      } else if (type === "progress") {
-        $("trProgressFill").style.width = `${progress}%`;
-        setStatus($("transcribeStatus"), message);
-      } else if (type === "done") {
-        state.lines = result.lines || [];
+      if (type === "status") setStatus($("transcribeStatus"), message);
+      else if (type === "progress") { $("trProgressFill").style.width = `${progress}%`; setStatus($("transcribeStatus"), message); }
+      else if (type === "done") {
+        pushUndo();
+        state.lines = (result.lines || []).map((l, idx) => ({ ...l, id: idx + 1 }));
         state.detectedLanguage = result.language || "en";
-        if (state.detectedLanguage === "ur") { state.settings.font_family = "Noto Nastaliq Urdu"; $("fontFamily").value = "Noto Nastaliq Urdu"; }
-        else if (state.detectedLanguage === "hi") { state.settings.font_family = "Noto Sans Devanagari"; $("fontFamily").value = "Noto Sans Devanagari"; }
-        renderLinesEditor();
-        renderWordsEditor();
-        renderPreviewFrame();
+        if (state.detectedLanguage === "ur") state.settings.font_family = "Noto Nastaliq Urdu";
+        else if (state.detectedLanguage === "hi") state.settings.font_family = "Noto Sans Devanagari";
+        state.selectedLineId = state.lines[0]?.id ?? null;
         $("trProgressFill").style.width = "100%";
         $("transcribeBtn").disabled = false;
         $("cancelTranscribeBtn").classList.add("hidden");
-        $("exportBtn").disabled = !caps?.bestExportMime || !state.lines.length;
-        setStatus($("transcribeStatus"), `Done! ${result.words.length} words (${result.modelUsed}, ${result.deviceUsed.toUpperCase()}).`, "ok");
+        syncControlsFromSettings();
+        refreshAllViews();
+        saveProjectLocal();
+        setStatus($("transcribeStatus"), `Generated ${state.lines.length} subtitle clips (${result.words.length} words).`, "ok");
       } else if (type === "error") {
         $("transcribeBtn").disabled = false;
         $("cancelTranscribeBtn").classList.add("hidden");
-        setStatus($("transcribeStatus"), `Transcription error: ${message}`, "err");
+        setStatus($("transcribeStatus"), `Error: ${message}`, "err");
       }
     };
 
@@ -407,124 +782,211 @@ async function runTranscribe() {
         modelId: $("modelSelect").value,
         language: $("languageSelect").value,
         device: $("deviceSelect").value,
-        maxWordsPerLine: Number($("wordsPerLine").value) || 6,
+        maxWordsPerLine: Number($("wordsPerLine").value) || 5,
       },
     });
   } catch (err) {
     $("transcribeBtn").disabled = false;
     $("cancelTranscribeBtn").classList.add("hidden");
-    setStatus($("transcribeStatus"), `Error: ${err.message}`, "err");
+    setStatus($("transcribeStatus"), err.message, "err");
   }
 }
 
-async function runExport() {
-  if (!state.mediaUrl || !state.lines.length || !caps?.bestExportMime) return;
-  const [w, h] = getExportDimensions();
-  const fps = $("lowResourceMode").checked ? 24 : 30;
+async function initCapabilities() {
+  caps = await detectCapabilities();
+  $("pillWebGPU").textContent = caps.webGPU ? "WebGPU" : "WASM";
+  $("pillWebGPU").classList.add(caps.webGPU ? "ok" : "warn");
+  $("pillExport").textContent = caps.bestExportMime ? caps.bestExportExt.toUpperCase() : "No Export";
+  $("pillExport").classList.add(caps.bestExportExt === "mp4" ? "ok" : "warn");
 
-  $("exportBtn").disabled = true;
-  $("cancelExportBtn").classList.remove("hidden");
-  $("exportProgressWrap").classList.remove("hidden");
-  $("finalVideoWrap").classList.add("hidden");
-  $("exportProgressFill").style.width = "0%";
-  setStatus($("exportStatus"), `Rendering ${w}×${h} @ ${fps} FPS (${caps.bestExportExt.toUpperCase()}) in real time...`);
-
-  exportAbort = new AbortController();
-  try {
-    const out = await exportKaraokeVideo({
-      mediaUrl: state.mediaUrl,
-      isVideo: state.isVideo,
-      videoSourceEl: $("videoPlayer"),
-      duration: state.duration,
-      lines: state.lines,
-      language: state.detectedLanguage,
-      settings: state.settings,
-      width: w,
-      height: h,
-      fps,
-      mimeType: caps.bestExportMime,
-      ext: caps.bestExportExt,
-      signal: exportAbort.signal,
-      onProgress: (pct, eta) => {
-        $("exportProgressFill").style.width = `${pct.toFixed(1)}%`;
-        $("exportProgressText").textContent = `${pct.toFixed(0)}%`;
-        $("exportEta").textContent = eta != null ? `ETA ~${Math.ceil(eta)}s` : "";
-      },
-    });
-
-    if (state.exportUrl) URL.revokeObjectURL(state.exportUrl);
-    state.exportUrl = URL.createObjectURL(out.blob);
-    const fname = `karaoke_${w}x${h}.${out.ext}`;
-    $("finalVideo").src = state.exportUrl;
-    $("downloadLink").href = state.exportUrl;
-    $("downloadLink").download = fname;
-    $("downloadLink").textContent = `Download ${fname} (${(out.blob.size / 1024 / 1024).toFixed(2)} MB)`;
-    $("finalVideoWrap").classList.remove("hidden");
-    setStatus($("exportStatus"), `Export complete! (${out.mimeType || out.ext.toUpperCase()})`, "ok");
-  } catch (err) {
-    setStatus($("exportStatus"), err.message, err.message.includes("cancelled") ? "" : "err");
-  } finally {
-    $("exportBtn").disabled = false;
-    $("cancelExportBtn").classList.add("hidden");
+  if (caps.webGPU) {
+    const opt = document.createElement("option");
+    opt.value = "webgpu";
+    opt.textContent = "WebGPU (GPU Accelerated)";
+    $("deviceSelect").prepend(opt);
+    $("deviceSelect").value = "webgpu";
   }
+  $("exportFormatNote").textContent = caps.bestExportMime
+    ? `Browser supports real ${caps.bestExportExt.toUpperCase()} export (${caps.bestExportMime}).`
+    : "MediaRecorder is not supported in this browser.";
 }
 
 function bindEvents() {
-  const dz = $("dropzone");
-  const inp = $("mediaInput");
-  $("browseBtn").onclick = (e) => { e.stopPropagation(); inp.click(); };
-  dz.onclick = () => inp.click();
-  inp.onchange = (e) => handleFile(e.target.files[0]);
-  dz.ondragover = (e) => { e.preventDefault(); dz.classList.add("drag"); };
-  dz.ondragleave = () => dz.classList.remove("drag");
-  dz.ondrop = (e) => { e.preventDefault(); dz.classList.remove("drag"); if (e.dataTransfer.files[0]) handleFile(e.dataTransfer.files[0]); };
+  // Left rail tabs
+  document.querySelectorAll(".rail-btn").forEach((btn) => {
+    btn.onclick = () => {
+      document.querySelectorAll(".rail-btn").forEach((b) => b.classList.remove("active"));
+      document.querySelectorAll(".drawer-pane").forEach((p) => p.classList.remove("active"));
+      btn.classList.add("active");
+      $(`pane-${btn.dataset.tab}`).classList.add("active");
+    };
+  });
 
+  // Import media
+  const inp = $("mediaInput");
+  $("importMediaBtn").onclick = $("addMediaPaneBtn").onclick = () => inp.click();
+  $("dropzone").onclick = () => inp.click();
+  inp.onchange = (e) => importFiles(e.target.files);
+  $("dropzone").ondragover = (e) => { e.preventDefault(); $("dropzone").classList.add("drag"); };
+  $("dropzone").ondragleave = () => $("dropzone").classList.remove("drag");
+  $("dropzone").ondrop = (e) => { e.preventDefault(); $("dropzone").classList.remove("drag"); importFiles(e.dataTransfer.files); };
+
+  // Toolbar
+  $("projectName").onchange = (e) => { state.projectName = e.target.value; saveProjectLocal(); };
+  $("undoBtn").onclick = undo;
+  $("redoBtn").onclick = redo;
+  $("saveProjectBtn").onclick = saveProjectLocal;
+  $("topAspectSelect").onchange = (e) => { state.settings.aspect_ratio = e.target.value; renderPreview(); saveProjectLocal(); };
+  $("previewQualitySelect").onchange = (e) => { state.previewQuality = e.target.value; renderPreview(); };
+
+  // Transport
+  $("playPauseBtn").onclick = () => state.isPlaying ? pausePlayback() : startPlayback();
+  $("seekBackBtn").onclick = () => seekTo(state.currentTime - 2);
+  $("seekFwdBtn").onclick = () => seekTo(state.currentTime + 2);
+  $("previewZoom").onchange = (e) => { state.previewZoom = e.target.value; renderPreview(); };
+  $("fullscreenBtn").onclick = () => $("previewCanvas").requestFullscreen?.();
+
+  // Timeline scrub on ruler
+  $("tlRuler").onmousedown = (e) => {
+    const scrub = (ev) => {
+      const rect = $("tlRuler").getBoundingClientRect();
+      const x = Math.max(0, ev.clientX - rect.left);
+      seekTo(x / state.zoom);
+    };
+    scrub(e);
+    const onUp = () => { window.removeEventListener("mousemove", scrub); window.removeEventListener("mouseup", onUp); };
+    window.addEventListener("mousemove", scrub);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  // Timeline toolbar
+  $("tlSplitBtn").onclick = $("inspSplitBtn").onclick = splitSelectedAtPlayhead;
+  $("tlDeleteBtn").onclick = $("inspDelBtn").onclick = deleteSelectedLine;
+  $("tlMergeBtn").onclick = $("inspMergeBtn").onclick = mergeSelectedWithNext;
+  $("tlSnapBtn").onclick = () => { state.snap = !state.snap; $("tlSnapBtn").classList.toggle("active", state.snap); };
+  $("tlZoomRange").oninput = (e) => { state.zoom = Number(e.target.value); $("tlZoomLabel").textContent = `${state.zoom} px/s`; renderTimeline(); };
+  $("tlZoomOutBtn").onclick = () => { state.zoom = Math.max(30, state.zoom - 15); $("tlZoomRange").value = state.zoom; $("tlZoomLabel").textContent = `${state.zoom} px/s`; renderTimeline(); };
+  $("tlZoomInBtn").onclick = () => { state.zoom = Math.min(220, state.zoom + 15); $("tlZoomRange").value = state.zoom; $("tlZoomLabel").textContent = `${state.zoom} px/s`; renderTimeline(); };
+
+  // Subtitle / text creation
+  $("addSubBtn").onclick = () => addLineAtPlayhead();
+  document.querySelectorAll(".tpl-card").forEach((c) => { c.onclick = () => addLineAtPlayhead(c.dataset.tpl); });
+
+  // Transcribe
   $("transcribeBtn").onclick = runTranscribe;
   $("cancelTranscribeBtn").onclick = () => {
     if (whisperWorker) { whisperWorker.terminate(); whisperWorker = null; }
     $("transcribeBtn").disabled = false;
     $("cancelTranscribeBtn").classList.add("hidden");
-    setStatus($("transcribeStatus"), "Transcription cancelled.");
+    setStatus($("transcribeStatus"), "Cancelled.");
   };
 
-  $("languageSelect").onchange = (e) => {
-    if (e.target.value !== "auto") {
-      state.detectedLanguage = e.target.value;
-      if (e.target.value === "ur") { state.settings.font_family = "Noto Nastaliq Urdu"; $("fontFamily").value = "Noto Nastaliq Urdu"; }
-      else if (e.target.value === "hi") { state.settings.font_family = "Noto Sans Devanagari"; $("fontFamily").value = "Noto Sans Devanagari"; }
-      renderPreviewFrame();
-    }
+  // Inspector bindings
+  $("clipTextInput").oninput = (e) => {
+    const line = state.lines.find((l) => l.id === state.selectedLineId);
+    if (!line) return;
+    line.text = e.target.value;
+    redistributeWords(line);
+    renderTimeline();
+    renderSubtitleList();
+    renderPreview();
+  };
+  $("clipStartInput").onchange = (e) => {
+    const line = state.lines.find((l) => l.id === state.selectedLineId);
+    if (!line) return;
+    line.start = Math.max(0, Number(e.target.value) || 0);
+    if (line.end <= line.start) line.end = line.start + 0.5;
+    redistributeWords(line);
+    renderTimeline();
+    renderPreview();
+  };
+  $("clipEndInput").onchange = (e) => {
+    const line = state.lines.find((l) => l.id === state.selectedLineId);
+    if (!line) return;
+    line.end = Math.max(line.start + 0.2, Number(e.target.value) || line.start + 0.5);
+    redistributeWords(line);
+    renderTimeline();
+    renderPreview();
   };
 
-  // Preset controls
-  $("presetSelect").onchange = (e) => { $("presetDesc").textContent = presetStore.get(e.target.value)?.description || ""; };
-  $("applyPresetBtn").onclick = () => applyPreset($("presetSelect").value);
+  const bindStyle = (id, key, isNum = false, isBool = false) => {
+    $(id).oninput = $(id).onchange = (e) => {
+      state.settings[key] = isBool ? e.target.value === "true" : isNum ? Number(e.target.value) : e.target.value;
+      if (id === "fxDarkRange") $("fxDarkVal").textContent = `${Math.round(state.settings.dark_opacity * 100)}%`;
+      if (id === "fxOutlineRange") $("fxOutlineVal").textContent = String(state.settings.outline_width);
+      if (id === "fxShadowRange") $("fxShadowVal").textContent = String(state.settings.shadow_depth);
+      renderTimeline();
+      renderPreview();
+    };
+  };
+  bindStyle("fontFamily", "font_family");
+  bindStyle("fontSize", "font_size", true);
+  bindStyle("fontBold", "bold", false, true);
+  bindStyle("textAlign", "text_align");
+  bindStyle("verticalPos", "vertical_position");
+  bindStyle("lineSpacing", "line_spacing", true);
+  bindStyle("upcomingColor", "upcoming_color");
+  bindStyle("currentColor", "current_color");
+  bindStyle("sungColor", "sung_color");
+  bindStyle("outlineColor", "outline_color");
+  bindStyle("fxDarkRange", "dark_opacity", true);
+  bindStyle("fxOutlineRange", "outline_width", true);
+  bindStyle("fxShadowRange", "shadow_depth", true);
+  bindStyle("videoBgMode", "video_bg_mode");
+  bindStyle("fitMode", "fit_mode");
+
+  $("langDir").onchange = (e) => { state.detectedLanguage = e.target.value; renderTimeline(); renderSubtitleList(); renderPreview(); };
+  document.querySelectorAll("#bgSwatches .swatch").forEach((sw) => {
+    sw.onclick = () => {
+      document.querySelectorAll("#bgSwatches .swatch").forEach((x) => x.classList.remove("active"));
+      sw.classList.add("active");
+      state.settings.bg_color = sw.dataset.color;
+      $("bgCustomColor").value = sw.dataset.color;
+      renderPreview();
+    };
+  });
+  $("bgCustomColor").oninput = (e) => { state.settings.bg_color = e.target.value; renderPreview(); };
+
+  // Audio volume / mute
+  const toggleMute = () => {
+    state.muted = !state.muted;
+    $("audioPlayer").muted = state.muted;
+    $("muteBtn").textContent = state.muted ? "Unmute" : "Mute";
+    $("hdrMuteBtn").textContent = state.muted ? "🔇" : "🔊";
+  };
+  $("muteBtn").onclick = $("hdrMuteBtn").onclick = toggleMute;
+  $("volumeSlider").oninput = (e) => {
+    state.volume = Number(e.target.value);
+    $("audioPlayer").volume = state.volume;
+    $("volumeVal").textContent = `${Math.round(state.volume * 100)}%`;
+  };
+
+  // Presets CRUD
   $("savePresetBtn").onclick = () => {
-    const name = prompt("Name for the new custom preset:");
-    if (!name || !name.trim()) return;
-    if (presetStore.get(name.trim()) && !confirm(`Overwrite existing preset "${name.trim()}"?`)) return;
-    const desc = prompt("Short description (optional):", "") || "";
-    const saved = presetStore.save(name.trim(), state.settings, desc);
-    refreshPresetsUI(saved);
-    setStatus($("presetStatus"), `Saved locally: ${saved}`, "ok");
+    const name = prompt("Name for new preset:");
+    if (!name?.trim()) return;
+    if (presetStore.get(name.trim()) && !confirm(`Overwrite "${name.trim()}"?`)) return;
+    const saved = presetStore.save(name.trim(), state.settings, prompt("Short description:", "") || "");
+    state.activePreset = saved;
+    renderPresetGrid();
+    setStatus($("presetStatus"), `Saved: ${saved}`, "ok");
   };
   $("dupPresetBtn").onclick = () => {
-    const src = $("presetSelect").value;
-    const newName = prompt(`Duplicate "${src}" as:`, `${src} Copy`);
-    if (!newName || !newName.trim()) return;
-    const saved = presetStore.duplicate(src, newName.trim());
-    refreshPresetsUI(saved);
-    setStatus($("presetStatus"), `Duplicated as: ${saved}`, "ok");
+    const src = state.activePreset || presetStore.names()[0];
+    const name = prompt(`Duplicate "${src}" as:`, `${src} Copy`);
+    if (!name?.trim()) return;
+    const saved = presetStore.duplicate(src, name.trim());
+    state.activePreset = saved;
+    renderPresetGrid();
+    setStatus($("presetStatus"), `Duplicated: ${saved}`, "ok");
   };
   $("delPresetBtn").onclick = () => {
-    const name = $("presetSelect").value;
-    if (presetStore.isBuiltin(name)) {
-      setStatus($("presetStatus"), "Built-in presets cannot be deleted. Duplicate it to customize.", "err");
-      return;
-    }
+    const name = state.activePreset;
+    if (!name || presetStore.isBuiltin(name)) { setStatus($("presetStatus"), "Select a custom preset to delete.", "err"); return; }
     if (!confirm(`Delete custom preset "${name}"?`)) return;
     presetStore.delete(name);
-    refreshPresetsUI();
+    state.activePreset = presetStore.names()[0];
+    renderPresetGrid();
     setStatus($("presetStatus"), `Deleted: ${name}`, "ok");
   };
   $("exportPresetsBtn").onclick = () => {
@@ -540,112 +1002,111 @@ function bindEvents() {
     const f = e.target.files[0];
     if (!f) return;
     try {
-      const count = presetStore.importJSON(await f.text());
-      refreshPresetsUI();
-      setStatus($("presetStatus"), `Imported ${count} preset(s)!`, "ok");
-    } catch (err) {
-      setStatus($("presetStatus"), `Import failed: ${err.message}`, "err");
-    }
+      const n = presetStore.importJSON(await f.text());
+      renderPresetGrid();
+      setStatus($("presetStatus"), `Imported ${n} preset(s)!`, "ok");
+    } catch (err) { setStatus($("presetStatus"), err.message, "err"); }
     e.target.value = "";
   };
 
-  // Aspect & background
-  document.querySelectorAll("#aspectGroup .seg-btn").forEach((btn) => {
-    btn.onclick = () => {
-      document.querySelectorAll("#aspectGroup .seg-btn").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      state.settings.aspect_ratio = btn.dataset.aspect;
-      renderPreviewFrame();
-    };
+  // Export Modal
+  $("openExportBtn").onclick = () => $("exportModal").classList.remove("hidden");
+  $("closeExportBtn").onclick = () => $("exportModal").classList.add("hidden");
+  $("startExportBtn").onclick = async () => {
+    const media = state.mediaItems.find((m) => m.id === state.activeMediaId);
+    if (!media || !state.lines.length) {
+      setStatus($("exportStatus"), "Import audio/video and add/generate at least one subtitle clip first.", "err");
+      return;
+    }
+    if (!caps?.bestExportMime) {
+      setStatus($("exportStatus"), "Browser does not support MediaRecorder video export.", "err");
+      return;
+    }
+    const resP = Number($("exportResSelect").value) || 1080;
+    const fps = Number($("exportFpsSelect").value) || 30;
+    const isPortrait = state.settings.aspect_ratio === "9:16";
+    const width = isPortrait ? (resP === 720 ? 720 : 1080) : (resP === 720 ? 1280 : 1920);
+    const height = isPortrait ? (resP === 720 ? 1280 : 1920) : (resP === 720 ? 720 : 1080);
+
+    $("startExportBtn").disabled = true;
+    $("cancelExportBtn").classList.remove("hidden");
+    $("exportProgressWrap").classList.remove("hidden");
+    $("finalVideoWrap").classList.add("hidden");
+    setStatus($("exportStatus"), `Rendering ${width}×${height} @ ${fps} FPS (${caps.bestExportExt.toUpperCase()})...`);
+    exportAbort = new AbortController();
+
+    try {
+      const out = await exportKaraokeVideo({
+        mediaUrl: media.url,
+        isVideo: media.type === "video",
+        videoSourceEl: $("videoPlayer"),
+        duration: media.duration || state.duration,
+        lines: state.lines,
+        language: state.detectedLanguage,
+        settings: state.settings,
+        width, height, fps,
+        mimeType: caps.bestExportMime,
+        ext: caps.bestExportExt,
+        signal: exportAbort.signal,
+        onProgress: (pct, eta) => {
+          $("exportProgressFill").style.width = `${pct.toFixed(1)}%`;
+          $("exportProgressText").textContent = `${pct.toFixed(0)}%`;
+          $("exportEta").textContent = eta != null ? `ETA ~${Math.ceil(eta)}s` : "";
+        },
+      });
+      if (state.exportUrl) URL.revokeObjectURL(state.exportUrl);
+      state.exportUrl = URL.createObjectURL(out.blob);
+      const fname = `${state.projectName.replace(/[^a-z0-9_-]+/gi, "_")}_${width}x${height}.${out.ext}`;
+      $("finalVideo").src = state.exportUrl;
+      $("downloadLink").href = state.exportUrl;
+      $("downloadLink").download = fname;
+      $("downloadLink").textContent = `Download ${fname} (${(out.blob.size / 1024 / 1024).toFixed(2)} MB)`;
+      $("finalVideoWrap").classList.remove("hidden");
+      setStatus($("exportStatus"), `Export complete!`, "ok");
+    } catch (err) {
+      setStatus($("exportStatus"), err.message, err.message.includes("cancelled") ? "" : "err");
+    } finally {
+      $("startExportBtn").disabled = false;
+      $("cancelExportBtn").classList.add("hidden");
+    }
+  };
+  $("cancelExportBtn").onclick = () => exportAbort?.abort();
+
+  // Keyboard shortcuts
+  window.addEventListener("keydown", (e) => {
+    const tag = (e.target.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "textarea" || tag === "select") return;
+    if (e.code === "Space") { e.preventDefault(); state.isPlaying ? pausePlayback() : startPlayback(); }
+    else if (e.key.toLowerCase() === "s") splitSelectedAtPlayhead();
+    else if (e.key === "Delete" || e.key === "Backspace") deleteSelectedLine();
+    else if (e.key === "ArrowLeft") seekTo(state.currentTime - 1);
+    else if (e.key === "ArrowRight") seekTo(state.currentTime + 1);
+    else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") { e.preventDefault(); undo(); }
+    else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") { e.preventDefault(); redo(); }
   });
-  $("videoBgMode").onchange = (e) => {
-    state.settings.video_bg_mode = e.target.value;
-    $("solidBgBox").classList.toggle("hidden", state.isVideo && e.target.value !== "solid");
-    renderPreviewFrame();
-  };
-  $("fitMode").onchange = (e) => { state.settings.fit_mode = e.target.value; renderPreviewFrame(); };
-  $("darkOpacity").oninput = (e) => {
-    state.settings.dark_opacity = Number(e.target.value);
-    $("darkOpacityVal").textContent = `${Math.round(state.settings.dark_opacity * 100)}%`;
-    renderPreviewFrame();
-  };
-  document.querySelectorAll("#bgSwatches .swatch").forEach((sw) => {
-    sw.onclick = () => {
-      document.querySelectorAll("#bgSwatches .swatch").forEach((s) => s.classList.remove("active"));
-      sw.classList.add("active");
-      state.settings.bg_color = sw.dataset.color;
-      $("bgCustomColor").value = sw.dataset.color;
-      renderPreviewFrame();
-    };
-  });
-  $("bgCustomColor").oninput = (e) => { state.settings.bg_color = e.target.value; renderPreviewFrame(); };
-
-  // Colors & text
-  $("upcomingColor").oninput = (e) => { state.settings.upcoming_color = e.target.value; $("upcomingHex").textContent = e.target.value.toUpperCase(); renderPreviewFrame(); };
-  $("currentColor").oninput = (e) => { state.settings.current_color = e.target.value; $("currentHex").textContent = e.target.value.toUpperCase(); renderPreviewFrame(); };
-  $("sungColor").oninput = (e) => { state.settings.sung_color = e.target.value; $("sungHex").textContent = e.target.value.toUpperCase(); renderPreviewFrame(); };
-  $("fontFamily").onchange = (e) => { state.settings.font_family = e.target.value; renderPreviewFrame(); };
-  $("fontSize").oninput = (e) => { state.settings.font_size = Number(e.target.value) || 76; renderPreviewFrame(); };
-  $("fontBold").onchange = (e) => { state.settings.bold = e.target.value === "true"; renderPreviewFrame(); };
-  $("textAlign").onchange = (e) => { state.settings.text_align = e.target.value; renderPreviewFrame(); };
-  $("verticalPos").onchange = (e) => { state.settings.vertical_position = e.target.value; renderPreviewFrame(); };
-  $("lineSpacing").oninput = (e) => { state.settings.line_spacing = Number(e.target.value) || 1.35; renderPreviewFrame(); };
-  $("outlineWidth").oninput = (e) => { state.settings.outline_width = Number(e.target.value) || 0; renderPreviewFrame(); };
-  $("shadowDepth").oninput = (e) => { state.settings.shadow_depth = Number(e.target.value) || 0; renderPreviewFrame(); };
-
-  // Transport
-  const audio = $("audioPlayer");
-  const video = $("videoPlayer");
-  $("playPauseBtn").onclick = () => { if (!audio.src) return; if (audio.paused) audio.play(); else audio.pause(); };
-  audio.onplay = () => {
-    $("playPauseBtn").textContent = "❚❚";
-    if (state.isVideo && video.src) { video.currentTime = audio.currentTime; video.play().catch(() => {}); }
-    tick();
-  };
-  audio.onpause = () => { $("playPauseBtn").textContent = "▶"; video.pause(); cancelAnimationFrame(state.rafId); renderPreviewFrame(); };
-  audio.onended = () => { $("playPauseBtn").textContent = "▶"; video.pause(); cancelAnimationFrame(state.rafId); };
-  $("seekBar").oninput = (e) => {
-    audio.currentTime = Number(e.target.value);
-    if (state.isVideo && video.src) video.currentTime = audio.currentTime;
-    $("currentTime").textContent = fmtTime(audio.currentTime);
-    renderPreviewFrame();
-  };
-
-  // Tabs
-  document.querySelectorAll(".tab-btn").forEach((btn) => {
-    btn.onclick = () => {
-      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
-      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
-      btn.classList.add("active");
-      $(btn.dataset.tab).classList.add("active");
-    };
-  });
-
-  // Add sample Urdu/Hindi/English line
-  $("addLineBtn").onclick = () => {
-    const start = state.lines.length ? Number((state.lines[state.lines.length - 1].end + 0.4).toFixed(2)) : 0;
-    const end = start + 3.0;
-    const sample = state.detectedLanguage === "ur" ? "دل کی بات زبان پر" : (state.detectedLanguage === "hi" ? "दिल की बात जुबान पर" : "Sing along with every word");
-    const toks = sample.split(" ");
-    const step = (end - start) / toks.length;
-    state.lines.push({
-      id: state.lines.length, start, end, text: sample,
-      words: toks.map((w, i) => ({ id: i, word: w, start: Number((start + i * step).toFixed(2)), end: Number((start + (i + 1) * step).toFixed(2)) })),
-    });
-    renderLinesEditor();
-    renderWordsEditor();
-    renderPreviewFrame();
-    if (state.mediaUrl && caps?.bestExportMime) $("exportBtn").disabled = false;
-  };
-
-  $("exportBtn").onclick = runExport;
-  $("cancelExportBtn").onclick = () => { if (exportAbort) exportAbort.abort(); };
 }
 
 (async () => {
   bindEvents();
   await initCapabilities();
   await presetStore.init();
-  refreshPresetsUI();
-  renderPreviewFrame();
+  loadProjectLocal();
+  // Seed initial sample Urdu + English demo segments if fresh so timeline looks rich & testable immediately
+  if (!state.lines.length) {
+    state.detectedLanguage = "ur";
+    state.settings.font_family = "Noto Nastaliq Urdu";
+    state.activePreset = "Royal Urdu";
+    const p = presetStore.get("Royal Urdu");
+    if (p) Object.assign(state.settings, { bg_color: p.bg_color, upcoming_color: p.upcoming_color, current_color: p.current_color, sung_color: p.sung_color, font_size: p.font_size });
+    state.lines = [
+      { id: 1, start: 0.3, end: 3.6, text: "دل کی بات زبان پر آئی", words: [] },
+      { id: 2, start: 4.0, end: 7.4, text: "آج ہر لفظ گنگنانے دو", words: [] },
+    ];
+    state.lines.forEach(redistributeWords);
+    state.selectedLineId = 1;
+    state.currentTime = 1.6;
+  }
+  syncControlsFromSettings();
+  renderPresetGrid();
+  refreshAllViews();
 })();
